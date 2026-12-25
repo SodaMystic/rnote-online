@@ -62,6 +62,7 @@ class Peer:
 @dataclass
 class LiveRoom:
     peers: dict = field(default_factory=dict)
+    departed: dict = field(default_factory=dict)
     history: deque = field(default_factory=deque)
     history_bytes: int = 0
     cursor: int = 0
@@ -69,10 +70,18 @@ class LiveRoom:
 
     def prune(self, now):
         for client in [cid for cid, peer in self.peers.items() if now - peer.seen >= PEER_TTL]:
-            del self.peers[client]
+            peer = self.peers.pop(client)
+            self.remember_departure(client, peer.seq, now)
+        for client in [cid for cid, (_, left) in self.departed.items() if now - left >= PEER_TTL]:
+            del self.departed[client]
         while self.history and (now - self.history[0][0] >= HISTORY_TTL
                                 or self.history_bytes > MAX_HISTORY_BYTES or len(self.history) > 512):
             self.history_bytes -= self.history.popleft()[1]
+
+    def remember_departure(self, client, seq, now):
+        self.departed[client] = (seq, now)
+        if len(self.departed) > 128:
+            del self.departed[next(iter(self.departed))]
 
     def exchange(self, data, digest, now, peer_limit, encode):
         client, seq, since = data.get('client'), data.get('seq'), data.get('since')
@@ -92,12 +101,16 @@ class LiveRoom:
         joining = peer is None
         leaving = bool(events and events[-1]['kind'] == 'leave')
         if joining and not leaving:
+            departed = self.departed.get(client)
+            if departed and seq <= departed[0]:
+                raise web.HTTPConflict(text='Stale live sequence')
             if len(self.peers) >= peer_limit:
                 raise web.HTTPServiceUnavailable(text='Participant limit reached')
             guest = self.guest_count
             self.guest_count += 1
             badge = {'client': client, 'name': f'Гость #{guest + 1}', 'color': COLORS[guest % len(COLORS)]}
             peer = self.peers[client] = Peer(badge, now)
+            self.departed.pop(client, None)
         if peer is not None:
             if seq < peer.seq or (seq == peer.seq and peer.last_request != digest):
                 raise web.HTTPConflict(text='Stale live sequence')
@@ -113,6 +126,7 @@ class LiveRoom:
             peer.seen = now
             if leaving:
                 del self.peers[client]
+                self.remember_departure(client, seq, now)
         self.prune(now)
         reset = joining or not self.cursor - len(self.history) <= since <= self.cursor
         delivered = []
