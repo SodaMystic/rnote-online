@@ -1,0 +1,14 @@
+/tmp
+/target
+/_flatpak_repo
+/_flatpak_app
+/_mesonbuild
+/_build
+/_install
+/.flatpak-builder
+/.editorconfig
+/*.code-workspace
+/.idea/
+*.mo
+.toggletasks.json
+*.flatpak
