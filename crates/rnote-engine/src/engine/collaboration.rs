@@ -1,10 +1,10 @@
 //! Stroke-level collaboration. Camera, selection and local tool state are never shared.
 use super::Engine;
+use crate::WidgetFlags;
 use crate::store::{
     HistoryEntry, StrokeKey, chrono_comp::StrokeLayer, render_comp::VIEWPORT_EXTENTS_MARGIN_FACTOR,
 };
 use crate::strokes::{Content, Stroke};
-use crate::WidgetFlags;
 use p2d::bounding_volume::BoundingVolume;
 use rnote_compose::ext::AabbExt;
 use rnote_compose::shapes::Shapeable;
@@ -144,6 +144,28 @@ mod tests {
             &before,
             &engine.store.get_stroke_arc(key).unwrap()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_id_matches_upsert_and_is_absent_from_native_file() -> anyhow::Result<()> {
+        use crate::fileformats::{FileFormatLoader, rnoteformat::RnoteFile};
+        let mut engine = Engine::default();
+        let mut state = CollaborationState::default();
+        let key = add(&mut engine);
+        let id = state.stroke_id(key).to_owned();
+        assert!(!state.contains_durable_id(&id));
+        let changes = state.changes(&engine)?;
+        assert_eq!(changes.upserts.keys().collect::<Vec<_>>(), vec![&id]);
+        assert!(state.contains_durable_id(&id));
+        let bytes = futures::executor::block_on(engine.save_as_rnote_bytes("test.rnote".into()))??;
+        let file = RnoteFile::load_from_bytes(&bytes)?;
+        let json = serde_json::to_string(&file.engine_snapshot)?;
+        assert!(!json.contains(&id));
+        let loaded = futures::executor::block_on(
+            crate::engine::EngineSnapshot::load_from_rnote_bytes(bytes),
+        )?;
+        assert_eq!(loaded.stroke_components.len(), 1);
         Ok(())
     }
 
@@ -337,6 +359,19 @@ impl StrokeChanges {
 }
 
 impl CollaborationState {
+    /// Reserve the same session-local ID for a live preview and its durable upsert.
+    pub fn stroke_id(&mut self, key: StrokeKey) -> &str {
+        self.keys.entry(key).or_insert_with(|| {
+            let id = uuid::Uuid::new_v4().to_string();
+            self.ids.insert(id.clone(), key);
+            id
+        })
+    }
+
+    pub fn contains_durable_id(&self, id: &str) -> bool {
+        self.baseline.contains_key(id)
+    }
+
     fn stroke_layer(engine: &Engine, key: StrokeKey, stroke: &Stroke) -> StrokeLayer {
         engine
             .store
@@ -371,11 +406,7 @@ impl CollaborationState {
             live_set.insert(key);
             let layer = Self::stroke_layer(engine, key, &stroke_arc);
             let chrono_t = engine.store.chrono_t(key);
-            if !self.keys.contains_key(&key) {
-                let id = uuid::Uuid::new_v4().to_string();
-                self.ids.insert(id.clone(), key);
-                self.keys.insert(key, id);
-            }
+            self.stroke_id(key);
 
             let cache_hit = self
                 .cache

@@ -356,6 +356,18 @@ impl DrawableOnDoc for Brush {
 impl Brush {
     const INPUT_OVERSHOOT: f64 = 30.0;
 
+    /// The actual store entry being drawn, including before the first segment is emitted.
+    pub fn preview(&self) -> Option<(StrokeKey, &Style)> {
+        match &self.state {
+            BrushState::Drawing {
+                current_stroke_key,
+                preview_style,
+                ..
+            } => Some((*current_stroke_key, preview_style)),
+            BrushState::Idle => None,
+        }
+    }
+
     fn get_preview_style(engine_view: &EngineView) -> Style {
         let mut style = engine_view
             .config

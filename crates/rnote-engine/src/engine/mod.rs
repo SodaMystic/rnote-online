@@ -951,4 +951,15 @@ impl Engine {
         self.penholder
             .current_pen_style_w_override(&engine_view!(self))
     }
+
+    pub fn current_pen_bounds(&self) -> Option<p2d::bounding_volume::Aabb> {
+        use crate::DrawableOnDoc;
+        self.penholder.bounds_on_doc(&engine_view!(self))
+    }
+
+    pub fn is_laser_tool(&self) -> bool {
+        self.current_pen_style_w_override() == PenStyle::Tools
+            && self.config.read().pens_config.tools_config.style
+                == crate::pens::pensconfig::toolsconfig::ToolStyle::Laser
+    }
 }
