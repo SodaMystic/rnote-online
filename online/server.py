@@ -14,7 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from aiohttp import http_exceptions, web
-from live import LiveRoom, MAX_BODY as LIVE_MAX_BODY
+from live import MAX_BODY as LIVE_MAX_BODY
+from live import LiveRoom
 
 MAX_STROKES = 20_000
 MAX_ROOMS = 100

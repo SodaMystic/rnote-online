@@ -1,11 +1,10 @@
 """Bounded, transient room feed. This state is never serialized with a document."""
+import re
 from collections import deque
 from dataclasses import dataclass, field
-import re
 from uuid import UUID
 
 from aiohttp import web
-
 
 MAX_BODY = 32 * 1024
 MAX_HISTORY_BYTES = 256 * 1024
@@ -32,9 +31,8 @@ def valid_event(event):
                 and (bounds is None or (isinstance(bounds, list) and len(bounds) == 4
                      and all(number(v) for v in bounds) and bounds[0] <= bounds[2]
                      and bounds[1] <= bounds[3])))
-    if kind != 'laser':
-        if not isinstance(event.get('id'), str) or not 1 <= len(event['id']) <= 100:
-            return False
+    if kind != 'laser' and (not isinstance(event.get('id'), str) or not 1 <= len(event['id']) <= 100):
+        return False
     if kind in ('end', 'cancel'):
         return len(event) == 2
     if kind == 'begin':

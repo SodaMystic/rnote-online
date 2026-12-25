@@ -1,14 +1,13 @@
 import gzip
 import json
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from aiohttp.test_utils import TestClient, TestServer
-
 import server
+from aiohttp.test_utils import TestClient, TestServer
 
 
 class LiveRoomTest(unittest.IsolatedAsyncioTestCase):
