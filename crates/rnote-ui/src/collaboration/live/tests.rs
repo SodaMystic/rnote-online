@@ -1,6 +1,7 @@
 use super::render::expire_laser;
 use super::*;
 use serde_json::json;
+use rnote_engine::Engine;
 fn reply(events: Vec<serde_json::Value>) -> Reply {
     serde_json::from_value(json!({"peers":[{"client":"other","name":"Гость #2","color":"#269964"}],"cursor":1,"reset":false,"events":events})).unwrap()
 }
@@ -59,9 +60,18 @@ fn cancel_reset_leave_and_stale_presence_clear_overlays() {
     let old = Instant::now() - STALE;
     let overlay = live.overlays.get_mut("other").unwrap();
     overlay.activity = Some((Mode::Text, [0.; 4], old));
-    overlay.cursor = Some((0., 0., old));
+    overlay.cursor = Some(cursor::Cursor::new([0., 0.], old));
     live.receive(reply(vec![]), "me", &state);
-    assert!(live.overlays["other"].activity.is_none() && live.overlays["other"].cursor.is_none());
+    let other = &live.overlays["other"];
+    assert!(
+        other.activity.is_none()
+            && other
+                .cursor
+                .as_ref()
+                .unwrap()
+                .sample(Instant::now())
+                .is_none()
+    );
     let mut reset = reply(vec![]);
     reset.reset = true;
     live.receive(reset, "me", &state);

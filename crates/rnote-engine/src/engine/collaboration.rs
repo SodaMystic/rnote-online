@@ -13,6 +13,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 impl Engine {
+    pub fn active_brush(&self) -> Option<(StrokeKey, &rnote_compose::Style)> {
+        match self.penholder.current_pen_ref() {
+            crate::pens::Pen::Brush(brush) => brush.preview(),
+            _ => None,
+        }
+    }
     pub fn begin_collaboration(&mut self) -> WidgetFlags {
         self.collaboration_active = true;
         self.store.history_disabled = true;
@@ -395,6 +401,7 @@ impl CollaborationState {
     }
 
     fn refresh_cache(&mut self, engine: &Engine) -> anyhow::Result<Vec<StrokeKey>> {
+        let unfinished = engine.active_brush().map(|(key, _)| key);
         let active_keys = engine.store.stroke_keys_unordered();
         let mut active = Vec::with_capacity(active_keys.len());
         let mut live_set = HashSet::with_capacity(active_keys.len());
@@ -404,6 +411,10 @@ impl CollaborationState {
                 continue;
             };
             live_set.insert(key);
+            if Some(key) == unfinished {
+                // Preserve the reservation, but do not serialize the builder's temporary style.
+                continue;
+            }
             let layer = Self::stroke_layer(engine, key, &stroke_arc);
             let chrono_t = engine.store.chrono_t(key);
             self.stroke_id(key);

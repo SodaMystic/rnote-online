@@ -1,17 +1,18 @@
 //! Session-only input and overlays. Coordinates on the wire are always document coordinates.
+mod checkpoint;
+mod cursor;
 mod input;
 mod render;
 #[cfg(test)]
 mod tests;
-pub(crate) use input::{blur, brush_sample, hide, laser_key, pointer};
+pub(crate) use input::{blur, brush_sample, hide, interrupt_brush, laser_key, laser_owns_pointer,pointer};
 pub(crate) use render::{draw, tick};
 
 use super::{CollaborationState, EncodedBody, RnAppWindow, RnCanvas, request_limited};
 use gtk4::{gdk, glib, prelude::*, subclass::prelude::*};
-use rnote_compose::Style;
+use checkpoint::ActiveBrush;
 use rnote_engine::{
-    Engine,
-    pens::{Pen, PenStyle},
+    pens::PenStyle,
     store::StrokeKey,
 };
 use serde::{Deserialize, Serialize};
@@ -110,7 +111,7 @@ struct Preview {
 
 #[derive(Debug, Default)]
 struct Overlay {
-    cursor: Option<(f64, f64, Instant)>,
+    cursor: Option<cursor::Cursor>,
     previews: BTreeMap<String, Preview>,
     activity: Option<(Mode, Bounds, Instant)>,
     laser: VecDeque<(Point, Instant)>,
@@ -125,7 +126,7 @@ pub(super) struct Live {
     pending: VecDeque<Event>,
     cursor: Option<Point>,
     cursor_dirty: bool,
-    brush: Option<(StrokeKey, String)>,
+    brush: Option<ActiveBrush>,
     activity: Option<(Mode, Bounds)>,
     laser_held: bool,
     laser_drag: bool,
@@ -228,17 +229,10 @@ pub(super) fn start(canvas: &RnCanvas, url: &str, client: String, running: Rc<Ce
                 let (header, redraw, delay) = match result {
                     Ok(reply) => {
                         since = reply.cursor;
-                        if reply.events.iter().any(|incoming| {
-                            !matches!(
-                                incoming.event,
-                                Event::Activity { bounds: None, .. } | Event::Hide
-                            )
-                        }) {
-                            last_activity = started;
-                        }
                         let reconnected = std::mem::take(&mut live.reconnecting);
-                        let (changed, redraw) =
+                        let (changed, redraw, moved) =
                             live.receive(reply, &client, &session.state.borrow());
+                        if moved {last_activity=started;}
                         backoff = Duration::from_millis(200);
                         let interval = if last_activity.elapsed() < Duration::from_secs(3) {
                             40
@@ -257,7 +251,6 @@ pub(super) fn start(canvas: &RnCanvas, url: &str, client: String, running: Rc<Ce
                         live.peers.clear();
                         live.overlays.clear();
                         live.pending.clear();
-                        live.brush = None;
                         live.cursor_dirty = true;
                         let delay = backoff;
                         backoff = (backoff * 2).min(Duration::from_secs(3));
@@ -325,7 +318,8 @@ impl Live {
     }
 
     fn finish_brush(&mut self, cancel: bool) {
-        if let Some((_, id)) = self.brush.take() {
+        if let Some(active) = self.brush.take() {
+            let id=active.id;
             self.queue(if cancel {
                 Event::Cancel { id }
             } else {
@@ -339,7 +333,7 @@ impl Live {
         if self
             .brush
             .as_ref()
-            .is_some_and(|(key, _)| preview(&engine).map(|(k, _)| k) != Some(*key))
+            .is_some_and(|active| engine.active_brush().map(|(k, _)| k) != Some(active.key))
         {
             self.finish_brush(true);
         }
@@ -364,22 +358,33 @@ impl Live {
             });
             self.activity = activity;
         }
-        if self.cursor_dirty || heartbeat && self.cursor.is_some() {
+        if self.cursor_dirty {
             events.push(match self.cursor {
                 Some([x, y, _]) => Event::Cursor { x, y },
                 None => Event::Hide,
             });
             self.cursor_dirty = false;
         }
-        // Eight packets of 32 triples fit the server's 32 KiB uncompressed request limit.
-        events.extend(self.pending.drain(..self.pending.len().min(8)));
+        self.drain_input(&mut events,heartbeat || self.reconnecting);
         events
     }
 
-    fn receive(&mut self, reply: Reply, client: &str, state: &CollaborationState) -> (bool, bool) {
+    fn drain_input(&mut self,events:&mut Vec<Event>,checkpoint:bool){
+        if checkpoint && let Some(active)=&self.brush {
+            // The checkpoint already includes samples awaiting transmission. Replaying
+            // those packets after the replacement would double back over the same path.
+            self.pending.retain(|e|!matches!(e,Event::Begin{id,..}|Event::Append{id,..} if id==&active.id));
+            active.checkpoint(events);
+        }
+        // At most 128 checkpoint triples and 128 queued triples fit the 32 KiB request.
+        events.extend(self.pending.drain(..self.pending.len().min(4)));
+    }
+
+    fn receive(&mut self, reply: Reply, client: &str, state: &CollaborationState) -> (bool, bool,bool) {
         let now = Instant::now();
         let roster_changed = self.peers != reply.peers;
         let mut redraw = reply.reset || roster_changed;
+        let mut moved=false;
         self.peers = reply.peers;
         if reply.reset {
             self.overlays.clear();
@@ -404,7 +409,10 @@ impl Live {
             }
             let overlay = self.overlays.entry(sender.clone()).or_default();
             match event {
-                Event::Cursor { x, y } => overlay.cursor = Some((x, y, now)),
+                Event::Cursor { x, y } => match &mut overlay.cursor {
+                    Some(cursor) => moved |= cursor.move_to([x, y], now),
+                    None => {overlay.cursor = Some(cursor::Cursor::new([x, y], now));moved=true;},
+                },
                 Event::Hide => overlay.cursor = None,
                 Event::Begin {
                     id,
@@ -450,9 +458,11 @@ impl Live {
                     overlay.previews.remove(&id);
                 }
                 Event::Activity { bounds, mode } => {
+                    moved |= overlay.activity.map(|(m,b,_)|(m,b)) != bounds.map(|b|(mode,b));
                     overlay.activity = bounds.map(|b| (mode, b, now))
                 }
                 Event::Laser { points } => {
+                    moved=true;
                     for point in points.into_iter().take(256) {
                         push_laser(&mut overlay.laser, point, now);
                     }
@@ -464,10 +474,6 @@ impl Live {
             }
         }
         for overlay in self.overlays.values_mut() {
-            if overlay.cursor.is_some_and(|(_, _, t)| t.elapsed() >= STALE) {
-                overlay.cursor = None;
-                redraw = true;
-            }
             if overlay
                 .activity
                 .is_some_and(|(_, _, t)| t.elapsed() >= STALE)
@@ -481,14 +487,7 @@ impl Live {
                 .retain(|id, p| !state.contains_durable_id(id) && p.updated.elapsed() < STALE);
             redraw |= old != overlay.previews.len();
         }
-        (roster_changed, redraw)
-    }
-}
-
-fn preview(engine: &Engine) -> Option<(StrokeKey, &Style)> {
-    match engine.penholder.current_pen_ref() {
-        Pen::Brush(brush) => brush.preview(),
-        _ => None,
+        (roster_changed, redraw,moved)
     }
 }
 

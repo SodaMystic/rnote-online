@@ -9,12 +9,16 @@ pub(crate) fn tick(canvas: &RnCanvas) {
     let mut slot = canvas.imp().online_session.borrow_mut();
     let Some(session) = slot.as_mut() else { return };
     let live = &mut session.live;
-    let mut redraw = false;
-    for trail in std::iter::once(&mut live.local_laser)
-        .chain(live.overlays.values_mut().map(|o| &mut o.laser))
-    {
-        redraw |= !trail.is_empty();
-        expire_laser(trail, Instant::now());
+    let now = Instant::now();
+    let mut redraw = !live.local_laser.is_empty();
+    expire_laser(&mut live.local_laser, now);
+    for overlay in live.overlays.values_mut() {
+        redraw |= overlay
+            .cursor
+            .as_mut()
+            .is_some_and(|c| c.advance_frame(now));
+        redraw |= !overlay.laser.is_empty();
+        expire_laser(&mut overlay.laser, now);
     }
     if redraw {
         canvas.queue_draw();
@@ -117,13 +121,18 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
             cx.set_dash(&[], 0.);
             cx.set_font_size(12. / zoom);
             cx.move_to(x0, y0 - 3. / zoom);
-            cx.show_text(match mode {
+            let activity = match mode {
                 Mode::Text => "Текст",
                 Mode::Select => "Выделение",
-            })?;
+            };
+            cx.show_text(&format!("{} · {activity}", peer.name))?;
         }
         laser(&cx, &overlay.laser, &peer.color, zoom)?;
-        if let Some((x, y, _)) = overlay.cursor {
+        if let Some(([x, y], alpha)) = overlay
+            .cursor
+            .as_ref()
+            .and_then(|c| c.sample(Instant::now()))
+        {
             cx.save()?;
             cx.translate(x, y);
             cx.scale(1. / zoom, 1. / zoom);
@@ -132,18 +141,18 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
             cx.line_to(9., 10.);
             cx.line_to(15., 8.);
             cx.close_path();
-            set_color(&cx, &peer.color, 1.);
+            set_color(&cx, &peer.color, alpha);
             cx.fill_preserve()?;
-            cx.set_source_rgb(1., 1., 1.);
+            cx.set_source_rgba(1., 1., 1., alpha);
             cx.set_line_width(1.);
             cx.stroke()?;
             cx.set_font_size(12.);
             let extents = cx.text_extents(&peer.name)?;
-            set_color(&cx, &peer.color, 0.95);
+            set_color(&cx, &peer.color, 0.95 * alpha);
             cx.rectangle(11., 12., extents.x_advance() + 8., 18.);
             cx.fill()?;
             cx.move_to(15., 25.);
-            cx.set_source_rgb(1., 1., 1.);
+            cx.set_source_rgba(1., 1., 1., alpha);
             cx.show_text(&peer.name)?;
             cx.restore()?;
         }

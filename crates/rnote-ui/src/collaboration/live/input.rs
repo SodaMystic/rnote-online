@@ -1,4 +1,4 @@
-use super::{Event, RnCanvas, preview, push_laser};
+use super::{ActiveBrush, Event, RnCanvas, push_laser};
 use gtk4::{prelude::*, subclass::prelude::*};
 use rnote_compose::{penevent::PenState, penpath::Element};
 use rnote_engine::pens::PenStyle;
@@ -13,17 +13,21 @@ pub(crate) fn hide(canvas: &RnCanvas) {
 
 pub(crate) fn blur(canvas: &RnCanvas) {
     hide(canvas);
-    let cancel_engine_brush = canvas.is_online() && preview(&canvas.engine_ref()).is_some();
     if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
         session.live.laser_held = false;
         // Keep an interrupted laser drag captured until the physical release. Otherwise
         // focusing the canvas again while the button is down can create a durable stroke.
-        session.live.finish_brush(true);
     }
+    interrupt_brush(canvas);
+}
+
+pub(crate) fn interrupt_brush(canvas:&RnCanvas){
+    if !canvas.is_online() {return;}
+    if let Some(session)=canvas.imp().online_session.borrow_mut().as_mut(){session.live.finish_brush(true);}
     // The brush creates its store entry at pointer-down. Finish its geometry/style once
     // if the widget loses focus without receiving a release, so sync cannot get stuck
     // behind an unfinished gesture or publish the engine's temporary preview style.
-    if cancel_engine_brush {
+    if canvas.engine_ref().active_brush().is_some() {
         canvas.imp().online_pointer_down.set(false);
         let (_, flags) = canvas.engine_mut().handle_pen_event(
             rnote_compose::PenEvent::Cancel,
@@ -32,6 +36,10 @@ pub(crate) fn blur(canvas: &RnCanvas) {
         );
         canvas.emit_handle_widget_flags(flags);
     }
+}
+
+pub(crate) fn laser_owns_pointer(canvas:&RnCanvas)->bool {
+    canvas.imp().online_session.borrow().as_ref().is_some_and(|s|s.live.laser_held || s.live.laser_drag)
 }
 
 pub(crate) fn laser_key(canvas: &RnCanvas, pressed: bool) -> bool {
@@ -60,8 +68,8 @@ pub(crate) fn pointer(canvas: &RnCanvas, element: Element, state: PenState) -> b
     if !point.iter().all(|v| v.is_finite()) {
         return false;
     }
+    live.cursor_dirty |= !live.cursor.is_some_and(|p|p[..2]==point[..2]);
     live.cursor = Some(point);
-    live.cursor_dirty = true;
     if live.laser_held || live.laser_drag {
         live.laser_drag = state == PenState::Down;
         live.sample(None, point);
@@ -81,15 +89,15 @@ pub(crate) fn brush_sample(canvas: &RnCanvas, element: Element, state: PenState,
     let Some(session) = slot.as_mut() else { return };
     let live = &mut session.live;
     let engine = canvas.engine_ref();
-    let preview = preview(&engine);
+    let preview = engine.active_brush();
     let [x, y, p] = [element.pos.x, element.pos.y, element.pressure.clamp(0., 1.)];
     if ![x, y, p].iter().all(|v| v.is_finite()) {
         return;
     }
-    if let Some((active, id)) = &live.brush {
-        let same = preview.is_some_and(|(key, _)| key == *active);
-        if !cancel && (same || state == PenState::Up) {
-            let id = id.clone();
+    if let Some(active) = &mut live.brush {
+        let same = preview.is_some_and(|(key, _)| key == active.key);
+        if !cancel && (same || state == PenState::Up) && active.record([x,y,p]) {
+            let id = active.id.clone();
             live.sample(Some(&id), [x, y, p]);
         }
         if cancel || !same {
@@ -109,7 +117,7 @@ pub(crate) fn brush_sample(canvas: &RnCanvas, element: Element, state: PenState,
             component(color.g),
             component(color.b)
         );
-        live.brush = Some((key, id.clone()));
+        live.brush = Some(ActiveBrush::new(key,id.clone(),style.stroke_width(),color.clone(),[x,y,p]));
         live.queue(Event::Begin {
             id,
             x,

@@ -62,6 +62,7 @@ pub(crate) fn handle_pointer_controller_event(
     }
 
     let mut handle_pen_event = false;
+    let laser_owned=live::laser_owns_pointer(canvas);
     let mut propagation = glib::Propagation::Proceed;
 
     match gdk_event_type {
@@ -106,7 +107,7 @@ pub(crate) fn handle_pointer_controller_event(
             }
 
             if handle_shortcut_key {
-                let shortcut_key = retrieve_button_shortcut_key(gdk_button, is_stylus);
+                let shortcut_key = pointer_shortcut_key(gdk_button, is_stylus,laser_owned);
 
                 if let Some(shortcut_key) = shortcut_key {
                     let (ep, wf) = canvas
@@ -185,15 +186,9 @@ pub(crate) fn handle_pointer_controller_event(
 
     if handle_pen_event {
         let Some(elements) = retrieve_pointer_elements(canvas, now, event, backlog_policy) else {
-            if matches!(
-                gdk_event_type,
-                gdk::EventType::ProximityOut
-                    | gdk::EventType::TouchCancel
-                    | gdk::EventType::TouchEnd
-            ) {
-                live::blur(canvas);
-            }
-            return (glib::Propagation::Proceed, pen_state, stylus_active);
+            if brush_interrupted(pen_state,gdk_event_type,false) {live::interrupt_brush(canvas);}
+            if pen_state!=PenState::Down {live::hide(canvas);}
+            return (if laser_owned {glib::Propagation::Stop}else{glib::Propagation::Proceed}, pen_state, stylus_active);
         };
         let modifier_keys = retrieve_modifier_keys(event.modifier_state());
         let pen_mode = retrieve_pen_mode(event);
@@ -213,6 +208,7 @@ pub(crate) fn handle_pointer_controller_event(
                 }
             }
 
+            if brush_interrupted(pen_state,gdk_event_type,true) {live::interrupt_brush(canvas);}
             if live::pointer(canvas, element, pen_state) {
                 propagation = glib::Propagation::Stop;
                 continue;
@@ -280,6 +276,14 @@ pub(crate) fn handle_pointer_controller_event(
 
     canvas.emit_handle_widget_flags(widget_flags);
     (propagation, pen_state, stylus_active)
+}
+
+fn brush_interrupted(state:PenState,event:gdk::EventType,has_position:bool)->bool {
+    state==PenState::Proximity || event==gdk::EventType::TouchCancel || !has_position && (state==PenState::Up || event==gdk::EventType::ButtonRelease)
+}
+
+fn pointer_shortcut_key(button:u32,stylus:bool,laser_owned:bool)->Option<ShortcutKey>{
+    if laser_owned {None} else {retrieve_button_shortcut_key(button,stylus)}
 }
 
 pub(crate) fn handle_key_controller_key_pressed(

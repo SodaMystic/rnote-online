@@ -447,6 +447,7 @@ pub(crate) fn disconnect_on_dispose(canvas: &RnCanvas) {
 }
 
 fn is_pointer_actively_drawing(canvas: &RnCanvas) -> bool {
+    if canvas.engine_ref().active_brush().is_some() {return true;}
     if !canvas.imp().online_pointer_down.get() {
         return false;
     }
@@ -909,6 +910,7 @@ async fn start(
             if let Some(canvas) = canvas {
                 let has_unsent_local_changes = result.is_err()
                     && (has_unacked_local_changes
+                        || canvas.engine_ref().active_brush().is_some()
                         || state
                             .borrow_mut()
                             .changes(&canvas.engine_ref())
