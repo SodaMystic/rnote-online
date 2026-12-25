@@ -3948,6 +3948,7 @@ dependencies = [
  "blocking",
  "cairo-rs",
  "chrono",
+ "flate2",
  "fs_extra",
  "futures",
  "gettext-rs",
