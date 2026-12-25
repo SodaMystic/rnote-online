@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from aiohttp import http_exceptions, web
+from live import LiveRoom, MAX_BODY as LIVE_MAX_BODY
 
 MAX_STROKES = 20_000
 MAX_ROOMS = 100
@@ -79,6 +80,7 @@ class Room:
     snapshot_cache_plain: bytes | None = None
     snapshot_cache_gzip: bytes | None = None
     active_waiters: set[str] = field(default_factory=set)
+    live: LiveRoom = field(default_factory=LiveRoom)
 
 
 class _PayloadTooLargeError(Exception):
@@ -406,36 +408,35 @@ async def _flush_room(
         room.saved_updated_at = max(room.saved_updated_at, updated_at)
 
 
-async def read_json_body(request):
+async def read_json_body(request, max_bytes=None):
+    if max_bytes is None:
+        max_bytes = REQUEST_MAX_BYTES
     encoding = request.headers.get("Content-Encoding", "").strip().lower()
     if encoding not in ("", "identity", "gzip"):
         raise web.HTTPBadRequest(text="Unsupported Content-Encoding")
     is_gzip = encoding == "gzip"
     try:
-        raw = await request.read()
+        raw = await request.clone(client_max_size=max_bytes + 1).read()
     except http_exceptions.ContentEncodingError:
         raise web.HTTPBadRequest(text="Invalid gzip body")
-    if len(raw) > REQUEST_MAX_BYTES:
+    if len(raw) > max_bytes:
         raise web.HTTPRequestEntityTooLarge(
-            max_size=REQUEST_MAX_BYTES, actual_size=len(raw)
+            max_size=max_bytes, actual_size=len(raw)
         )
-    # aiohttp defaults to auto_decompress=True, so `request.read()` may already return
-    # decompressed JSON bytes while keeping the `Content-Encoding: gzip` header intact.
-    needs_decompress = is_gzip and raw[:2] == b"\x1f\x8b"
     try:
-        if needs_decompress or len(raw) >= GZIP_MIN_BYTES:
+        if is_gzip or len(raw) >= GZIP_MIN_BYTES:
             data, raw = await asyncio.to_thread(
-                _decode_json_body, raw, needs_decompress, REQUEST_MAX_BYTES
+                _decode_json_body, raw, is_gzip, max_bytes
             )
         else:
             data = json.loads(raw)
     except _PayloadTooLargeError as err:
         raise web.HTTPRequestEntityTooLarge(
-            max_size=REQUEST_MAX_BYTES, actual_size=err.actual_size
+            max_size=max_bytes, actual_size=err.actual_size
         )
     except zlib.error:
         raise web.HTTPBadRequest(text="Invalid gzip body")
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError):
         raise web.HTTPBadRequest(text="Invalid JSON")
     if not isinstance(data, dict):
         raise web.HTTPBadRequest(text="Expected an object")
@@ -736,6 +737,20 @@ async def exchange(request):
     return await json_response(request, {"revision": room.revision, "events": pending})
 
 
+async def exchange_live(request):
+    token = request.match_info['room']
+    room = request.app[ROOMS].get(token)
+    if room is None:
+        raise web.HTTPNotFound(text='Room not found or expired')
+    data, raw = await read_json_body(request, LIVE_MAX_BODY)
+    if request.app[ROOMS].get(token) is not room:
+        raise web.HTTPNotFound(text='Room not found or expired')
+    now = time.monotonic()
+    reply = room.live.exchange(data, _sha256_digest(raw), now, MAX_PEERS, dump_compact)
+    room.touched = now
+    return await json_response(request, reply)
+
+
 @web.middleware
 async def security_headers(request, handler):
     response = await handler(request)
@@ -760,6 +775,7 @@ async def cleanup(app):
             await asyncio.sleep(60)
             now = time.monotonic()
             for key, room in list(app[ROOMS].items()):
+                room.live.prune(now)
                 if now - room.touched > TTL:
                     del app[ROOMS][key]
                     if state_dir is not None:
@@ -804,12 +820,14 @@ STATE_DIR = web.AppKey("state_dir", Path | None)
 
 
 def make_app(state_dir: Path | str | None = None):
-    app = web.Application(client_max_size=REQUEST_MAX_BYTES, middlewares=[security_headers])
+    app = web.Application(client_max_size=REQUEST_MAX_BYTES, middlewares=[security_headers],
+                          handler_args={'auto_decompress': False})
     app[ROOMS] = {}
     app[STATE_DIR] = Path(state_dir) if state_dir is not None else None
     app.router.add_post("/rooms", create)
     app.router.add_get("/rooms/{room}", snapshot)
     app.router.add_post("/rooms/{room}/events", exchange)
+    app.router.add_post("/rooms/{room}/live", exchange_live)
     app.cleanup_ctx.append(cleanup)
     return app
 
