@@ -305,6 +305,7 @@ mod imp {
                 #[upgrade_or]
                 glib::ControlFlow::Break,
                 move |_widget, _frame_clock| {
+                    crate::collaboration::live::tick(&canvas);
                     if canvas.engine_mut().animation.process_frame() {
                         let optimize_epd = canvas.engine_ref().optimize_epd();
                         canvas.engine_mut().handle_animation_frame();
@@ -536,6 +537,7 @@ mod imp {
                 self.engine
                     .borrow()
                     .draw_to_gtk_snapshot(snapshot, obj.bounds())?;
+                crate::collaboration::live::draw(&obj, snapshot)?;
 
                 // pop the clip
                 snapshot.pop();
@@ -551,6 +553,13 @@ mod imp {
     impl RnCanvas {
         fn setup_input(&self) {
             let obj = self.obj();
+
+            obj.connect_has_focus_notify(|canvas| {
+                if !canvas.has_focus() {
+                    crate::collaboration::live::blur(canvas);
+                }
+            });
+            obj.connect_unmap(crate::collaboration::live::blur);
 
             // Pointer controller
             let pen_state = Cell::new(PenState::Up);

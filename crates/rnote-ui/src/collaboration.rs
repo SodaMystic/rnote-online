@@ -1,4 +1,5 @@
 //! Online rooms for the native GTK canvas. All HTTP work runs off the UI thread.
+pub(crate) mod live;
 use crate::{RnAppWindow, RnCanvas};
 use adw::prelude::*;
 use anyhow::{Context, bail};
@@ -9,7 +10,7 @@ use rnote_engine::engine::collaboration::{CollaborationState, StrokeChanges};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     rc::Rc,
@@ -30,6 +31,8 @@ const TYPEWRITER_ACTIVE_WINDOW: Duration = Duration::from_millis(600);
 pub(crate) struct OnlineSession {
     running: Rc<Cell<bool>>,
     url: String,
+    live: live::Live,
+    state: Rc<RefCell<CollaborationState>>,
 }
 
 #[derive(Serialize)]
@@ -166,11 +169,12 @@ fn validate_url(input: &str, room: bool) -> anyhow::Result<String> {
     }
     let normalized = if trimmed.contains("://") {
         trimmed.to_owned()
-    } else if trimmed
-        .split(['/', '?', '#'])
-        .next()
-        .is_some_and(|head| !head.contains(':') || head.contains('.') || head.starts_with('[') || head.starts_with("localhost:"))
-    {
+    } else if trimmed.split(['/', '?', '#']).next().is_some_and(|head| {
+        !head.contains(':')
+            || head.contains('.')
+            || head.starts_with('[')
+            || head.starts_with("localhost:")
+    }) {
         format!("http://{trimmed}")
     } else {
         trimmed.to_owned()
@@ -243,6 +247,15 @@ async fn request<T: DeserializeOwned + Send + 'static>(
     url: String,
     body: Option<Arc<EncodedBody>>,
 ) -> Result<T, RequestError> {
+    request_limited(agent, url, body, MAX_RESPONSE_BYTES).await
+}
+
+async fn request_limited<T: DeserializeOwned + Send + 'static>(
+    agent: ureq::Agent,
+    url: String,
+    body: Option<Arc<EncodedBody>>,
+    max_bytes: usize,
+) -> Result<T, RequestError> {
     blocking::unblock(move || {
         let result = if let Some(body) = body {
             let mut req = agent.post(&url).set("Content-Type", "application/json");
@@ -294,14 +307,14 @@ async fn request<T: DeserializeOwned + Send + 'static>(
         let mut bytes = vec![];
         response
             .into_reader()
-            .take(MAX_RESPONSE_BYTES as u64 + 1)
+            .take(max_bytes as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| RequestError {
                 status: Some(status),
                 retryable: true,
                 message: "Обрыв соединения при чтении ответа сервера".to_owned(),
             })?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
+        if bytes.len() > max_bytes {
             return Err(RequestError {
                 status: Some(status),
                 retryable: false,
@@ -327,8 +340,14 @@ async fn request_with_retry<T: DeserializeOwned + Send + 'static>(
     loop {
         match request(agent.clone(), url.to_owned(), body.clone()).await {
             Ok(val) => return Ok(val),
-            Err(err) if err.retryable && attempt < MAX_SYNC_RETRIES && running.get() => {
-                attempt += 1;
+            // A network interruption should not discard the session (or the unacknowledged
+            // encoded batch). HTTP errors still follow the bounded retry policy.
+            Err(err)
+                if err.retryable
+                    && (err.status.is_none() || attempt < MAX_SYNC_RETRIES)
+                    && running.get() =>
+            {
+                attempt = (attempt + 1).min(MAX_SYNC_RETRIES);
                 let backoff_ms = (400u64 << (attempt - 1)).min(8_000);
                 glib::timeout_future(Duration::from_millis(backoff_ms)).await;
                 if !running.get() {
@@ -408,6 +427,8 @@ pub(crate) fn disconnect(canvas: &RnCanvas) {
     let session = canvas.imp().online_session.borrow_mut().take();
     if let Some(session) = session {
         session.running.set(false);
+        canvas.imp().online_pointer_down.set(false);
+        canvas.queue_draw();
         let flags = canvas.engine_mut().end_collaboration();
         canvas.emit_handle_widget_flags(flags);
         if canvas.output_file().is_none() {
@@ -588,7 +609,8 @@ async fn start(
         canvas.engine_mut().document = snapshot.document;
         // Defer rendering until append_wrapper_new_tab -> set_active(true) so strokes
         // are rendered once at the real window scale factor instead of multiple times.
-        let mut flags = state.join_with_render(&mut canvas.engine_mut(), snapshot.strokes, false)?;
+        let mut flags =
+            state.join_with_render(&mut canvas.engine_mut(), snapshot.strokes, false)?;
         flags.resize = true;
         flags.redraw = true;
         window.append_wrapper_new_tab(&wrapper);
@@ -601,12 +623,17 @@ async fn start(
     };
 
     let running = Rc::new(Cell::new(true));
+    let state = Rc::new(RefCell::new(state));
+    let client = uuid::Uuid::new_v4().to_string();
     let collab_flags = canvas.engine_mut().begin_collaboration();
     window.handle_widget_flags(collab_flags, &canvas);
     canvas.imp().online_session.replace(Some(OnlineSession {
         running: running.clone(),
         url: url.clone(),
+        live: live::Live::default(),
+        state: state.clone(),
     }));
+    live::start(&canvas, &url, client.clone(), running.clone());
     canvas.set_empty(false);
     canvas.set_unsaved_changes(false);
     window.clipboard().set_text(&url);
@@ -626,7 +653,7 @@ async fn start(
     glib::spawn_future_local(async move {
         let mut revision = revision;
         let mut seq = 0u64;
-        let mut client = uuid::Uuid::new_v4().to_string();
+        let mut client = client;
         let mut last_activity = Instant::now();
         let mut last_local_change: Option<Instant> = None;
         let mut consecutive_resyncs = 0u32;
@@ -654,7 +681,7 @@ async fn start(
                     break;
                 };
 
-                let changes = state.changes(&canvas.engine_ref())?;
+                let changes = state.borrow_mut().changes(&canvas.engine_ref())?;
                 canvas.engine_mut().purge_trashed_strokes();
 
                 let has_local_changes = !changes.is_empty();
@@ -668,10 +695,14 @@ async fn start(
 
                 // Flush previously deferred remote changes once Typewriter is no longer actively typing.
                 if !pending_remote.is_empty()
-                    && !is_typewriter_actively_editing(&canvas, last_local_change, has_local_changes)
+                    && !is_typewriter_actively_editing(
+                        &canvas,
+                        last_local_change,
+                        has_local_changes,
+                    )
                 {
                     let render_content = canvas.is_mapped();
-                    let (flags, skipped) = state.apply_resilient(
+                    let (flags, skipped) = state.borrow_mut().apply_resilient(
                         &mut canvas.engine_mut(),
                         pending_remote.take(),
                         render_content,
@@ -751,8 +782,7 @@ async fn start(
                             if !running.get() {
                                 break;
                             }
-                            let Some(canvas) =
-                                wait_for_root_attached(&weak_canvas, &running).await
+                            let Some(canvas) = wait_for_root_attached(&weak_canvas, &running).await
                             else {
                                 break;
                             };
@@ -760,7 +790,7 @@ async fn start(
                             let (mut flags, skipped) = {
                                 let mut engine = canvas.engine_mut();
                                 engine.document = snapshot.document;
-                                let (mut flags, skipped) = state.merge_resync(
+                                let (mut flags, skipped) = state.borrow_mut().merge_resync(
                                     &mut engine,
                                     snapshot.strokes,
                                     sent_upserts.as_ref(),
@@ -831,10 +861,14 @@ async fn start(
                 }
 
                 if !pending_remote.is_empty()
-                    && !is_typewriter_actively_editing(&canvas, last_local_change, has_local_changes)
+                    && !is_typewriter_actively_editing(
+                        &canvas,
+                        last_local_change,
+                        has_local_changes,
+                    )
                 {
                     let render_content = canvas.is_mapped();
-                    let (flags, skipped) = state.apply_resilient(
+                    let (flags, skipped) = state.borrow_mut().apply_resilient(
                         &mut canvas.engine_mut(),
                         pending_remote.take(),
                         render_content,
@@ -868,9 +902,7 @@ async fn start(
             let attached_window = canvas
                 .as_ref()
                 .and_then(|c| c.root().and_downcast::<RnAppWindow>());
-            let current_window = attached_window
-                .clone()
-                .or_else(|| weak_window.upgrade());
+            let current_window = attached_window.clone().or_else(|| weak_window.upgrade());
             let mut closed_or_cleared = false;
             let mut kept_for_unsent_changes = false;
 
@@ -878,6 +910,7 @@ async fn start(
                 let has_unsent_local_changes = result.is_err()
                     && (has_unacked_local_changes
                         || state
+                            .borrow_mut()
                             .changes(&canvas.engine_ref())
                             .map(|c| !c.is_empty())
                             .unwrap_or(true));

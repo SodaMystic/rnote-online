@@ -619,11 +619,12 @@ impl RnAppWindow {
         // Titles
         let title = canvas.doc_title_display();
         let subtitle = canvas.doc_folderpath_display();
-        let subtitle = if canvas.imp().online_session.borrow().is_some() {
-            format!("Онлайн-комната · {subtitle}")
-        } else {
-            subtitle
-        };
+        let roster = crate::collaboration::live::roster(canvas);
+        let (subtitle, tooltip) =
+            roster.map_or((subtitle, None), |(title, tooltip)| (title, Some(tooltip)));
+        self.main_header()
+            .main_title()
+            .set_tooltip_markup(tooltip.as_deref());
 
         self.set_title(Some(
             &(title.clone() + " - " + config::APP_NAME_CAPITALIZED),

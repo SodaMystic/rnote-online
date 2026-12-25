@@ -1,5 +1,6 @@
 // Imports
 use super::RnCanvas;
+use crate::collaboration::live;
 use gtk4::{Native, gdk, glib, graphene, prelude::*};
 use p2d::math::Vector2;
 use rnote_compose::penevent::{KeyboardKey, ModifierKey, PenEvent, PenState, ShortcutKey};
@@ -30,6 +31,9 @@ pub(crate) fn handle_pointer_controller_event(
     let mut widget_flags = WidgetFlags::default();
     let touch_drawing = canvas.touch_drawing();
     let gdk_event_type = event.event_type();
+    if gdk_event_type == gdk::EventType::LeaveNotify {
+        live::hide(canvas);
+    }
     let gdk_modifiers = event.modifier_state();
     let _gdk_device = event.device().unwrap();
     let backlog_policy = canvas.engine_ref().penholder.backlog_policy();
@@ -181,6 +185,14 @@ pub(crate) fn handle_pointer_controller_event(
 
     if handle_pen_event {
         let Some(elements) = retrieve_pointer_elements(canvas, now, event, backlog_policy) else {
+            if matches!(
+                gdk_event_type,
+                gdk::EventType::ProximityOut
+                    | gdk::EventType::TouchCancel
+                    | gdk::EventType::TouchEnd
+            ) {
+                live::blur(canvas);
+            }
             return (glib::Propagation::Proceed, pen_state, stylus_active);
         };
         let modifier_keys = retrieve_modifier_keys(event.modifier_state());
@@ -201,6 +213,10 @@ pub(crate) fn handle_pointer_controller_event(
                 }
             }
 
+            if live::pointer(canvas, element, pen_state) {
+                propagation = glib::Propagation::Stop;
+                continue;
+            }
             match pen_state {
                 PenState::Up => {
                     canvas.enable_drawing_cursor(false);
@@ -246,7 +262,20 @@ pub(crate) fn handle_pointer_controller_event(
                     propagation = ep.into_glib();
                 }
             }
+            live::brush_sample(
+                canvas,
+                element,
+                pen_state,
+                gdk_event_type == gdk::EventType::TouchCancel,
+            );
         }
+    }
+
+    if matches!(
+        gdk_event_type,
+        gdk::EventType::ProximityOut | gdk::EventType::TouchCancel | gdk::EventType::TouchEnd
+    ) {
+        live::hide(canvas);
     }
 
     canvas.emit_handle_widget_flags(widget_flags);
@@ -260,6 +289,20 @@ pub(crate) fn handle_key_controller_key_pressed(
 ) -> glib::Propagation {
     trace!("canvas event key pressed - gdk_key: {gdk_key:?}, gdk_modifiers: {gdk_modifiers:?}");
     canvas.grab_focus();
+
+    if gdk_key == gdk::Key::l
+        && gdk_modifiers
+            .intersection(
+                gdk::ModifierType::SHIFT_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::SUPER_MASK,
+            )
+            .is_empty()
+        && live::laser_key(canvas, true)
+    {
+        return glib::Propagation::Stop;
+    }
 
     let now = Instant::now();
     let keyboard_key = retrieve_keyboard_key(gdk_key);
@@ -286,11 +329,14 @@ pub(crate) fn handle_key_controller_key_pressed(
 }
 
 pub(crate) fn handle_key_controller_key_released(
-    _canvas: &RnCanvas,
+    canvas: &RnCanvas,
     gdk_key: gdk::Key,
     gdk_modifiers: gdk::ModifierType,
 ) {
     trace!("canvas event key released - gdk_key: {gdk_key:?}, gdk_modifiers: {gdk_modifiers:?}");
+    if gdk_key == gdk::Key::l || gdk_key == gdk::Key::L {
+        live::laser_key(canvas, false);
+    }
 }
 
 pub(crate) fn handle_imcontext_text_commit(canvas: &RnCanvas, text: &str) {
