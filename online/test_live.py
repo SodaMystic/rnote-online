@@ -214,3 +214,38 @@ class LiveRoomTest(unittest.IsolatedAsyncioTestCase):
         await self.live(self.alice, 1, fresh['cursor'], [event])
         async with self.http.get(self.room) as response:
             self.assertEqual(await response.json(), expected)
+
+    async def test_durable_final_arrives_while_same_id_preview_is_active(self):
+        stroke_id = str(uuid4())
+        initial = {'protocol': 1, 'document': {'title': 'shared'}, 'revision': 0, 'strokes': {}}
+        reader = await self.live(self.bob, 1, 0)
+        begin = {'kind': 'begin', 'id': stroke_id, 'x': 1, 'y': 2,
+                 'p': 0.5, 'width': 2, 'color': '#336699'}
+        append = {'kind': 'append', 'id': stroke_id, 'points': [[3, 4, 1]]}
+        writer = await self.live(self.alice, 1, 0, [begin, append])
+        seen = await self.live(self.bob, 2, reader['cursor'])
+        self.assertEqual(seen['events'], [dict(e, client=self.alice) for e in (begin, append)])
+        async with self.http.get(self.room) as response:
+            self.assertEqual(await response.json(), initial)
+
+        final_strokes = {stroke_id: {'stroke': {'brushstroke': {}}, 'layer': 'document'}}
+        async with self.http.post(self.room + '/events', json={
+            'client': self.alice, 'seq': 1, 'since': 0, 'upserts': final_strokes, 'deletes': [],
+        }) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual((await response.json())['revision'], 1)
+        async with self.http.post(self.room + '/events', json={
+            'client': self.bob, 'seq': 1, 'since': 0, 'upserts': {}, 'deletes': [],
+        }) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual((await response.json())['events'], [{
+                'client': self.alice, 'revision': 1, 'upserts': final_strokes, 'deletes': [],
+            }])
+
+        # The last live packet can take longer to arrive than the durable final.
+        end = {'kind': 'end', 'id': stroke_id}
+        await self.live(self.alice, 2, writer['cursor'], [append, end])
+        tail = await self.live(self.bob, 3, seen['cursor'])
+        self.assertEqual(tail['events'], [dict(e, client=self.alice) for e in (append, end)])
+        async with self.http.get(self.room) as response:
+            self.assertEqual(await response.json(), dict(initial, strokes=final_strokes, revision=1))
