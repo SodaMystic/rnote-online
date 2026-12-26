@@ -15,6 +15,7 @@
 
 ## История изменений
 - *2026-12-26:* Создан модуль `localsettings.rs`, подключён в `appwindow/mod.rs`, `workspacesbar/mod.rs`, `collaboration.rs`, `main.rs` и `meson.build`.
+- *2026-12-27 (Никнеймы и цвет курсора):* Добавлены поля `online_nickname`, `online_cursor_color` и хелперы `load_online_nickname` / `save_online_nickname` / `load_online_cursor_color` / `save_online_cursor_color` для сохранения между запусками (пустое значение / «Авто» очищает поле).
 
 ## Что осталось исправить
 - [ ] (Опционально) Добавить debounce-сохранение через 1 с после изменения параметров в `settingspanel`.

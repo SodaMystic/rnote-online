@@ -26,6 +26,7 @@
 
 ## История изменений
 - *2026-12-26 (C1):* Добавлены `validate_and_sanitize_shared_stroke` и `decode_and_validate_shared_stroke` (отклонение `BrushStroke` с `Style::Rough`, невалидных `BitmapImage` и невалидных границ; санитизация `chrono_t > u32::MAX / 2`) + 3 теста C1.
+- *2026-12-27 (Фикс скачков RAM / утечек кэша):* Заменён `EncodedJson` на `StrokeDigest`: `BitmapImage` больше **не хранит** полный base64 JSON в `cache` и `baseline` (лёгкий `BitmapDigest`: размеры, формат, длина, 2 независимых хэша пикселей, `dp3`-геометрия, `layer`, `chrono_t`), сериализуется в `Value` только по требованию при отправке. Для не-картинок используется `Arc<String>` и `SharedStrokeNoChronoRef` (без двойного кодирования при санитизации `chrono_t`). Добавлен `export_strokes_by_ids` и 3 новых unit-теста (`bitmap_digest_tracks_edits_avoids_resends_and_preserves_echo_identity`, `merge_resync_preserves_unsent_bitmap_edits_and_remote_changes`, `bitmap_chrono_t_u32_max_is_sanitized_without_resend`).
 
 ## Что осталось исправить
 - [ ] **H1:** Перевести `join_with_render` на `skip_invalid = true` с возвратом/логированием счётчика пропущенных штрихов.

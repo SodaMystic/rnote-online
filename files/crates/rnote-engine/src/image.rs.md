@@ -17,6 +17,7 @@
 
 ## История изменений
 - *2026-12-26 (C1):* Защищены `assert_valid()`, `to_memtexture()`, `draw()` от переполнения `u32` и запредельных размеров; добавлен unit-тест.
+- *2026-12-27 (Фикс RAM):* В `From<image::DynamicImage>` заменено `.into_rgba8().to_vec()` на `.into_rgba8().into_raw()` (убрано лишнее 2× копирование буфера при импорте). **H4** закрыт на уровне сетевого транспорта (`rnote-ui/src/collaboration/blobs.rs`).
 
 ## Что осталось исправить
 - [ ] **H4:** Перевести сетевую передачу `BitmapImage` на сжатый PNG/WebP (или content-addressed blob API).
