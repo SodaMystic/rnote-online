@@ -30,7 +30,7 @@ pub(crate) const MAX_IMAGE_WIRE_DIM_PX: u32 = 2048;
 
 const MAX_DECODE_DIM_PX: u32 = 16_384;
 const MAX_DECODE_RGBA_BYTES: usize = 256 * 1024 * 1024;
-const MAX_BYTES_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_BYTES_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const JPEG_QUALITY: u8 = 85;
 const PNG_MAGIC: &[u8; 8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const JPEG_MAGIC: &[u8; 3] = &[0xFF, 0xD8, 0xFF];
@@ -98,35 +98,65 @@ pub(crate) struct PrepareResult {
     pub(crate) blobs_unsupported: bool,
 }
 
+#[derive(Debug)]
+struct CachedBlobBytes {
+    bytes: Arc<Vec<u8>>,
+    last_used: u64,
+}
+
 #[derive(Debug, Default)]
 struct BlobStoreInner {
     uploaded: HashSet<String>,
-    bytes_cache: HashMap<String, Arc<Vec<u8>>>,
+    bytes_cache: HashMap<String, CachedBlobBytes>,
     bytes_cache_total: usize,
+    bytes_cache_clock: u64,
     raw_to_meta: HashMap<u64, BlobMeta>,
     blobs_unsupported: bool,
 }
 
 impl BlobStoreInner {
+    fn next_clock(&mut self) -> u64 {
+        self.bytes_cache_clock = self.bytes_cache_clock.wrapping_add(1);
+        self.bytes_cache_clock
+    }
+
     fn insert_bytes(&mut self, sha256: String, bytes: Arc<Vec<u8>>) {
+        self.insert_bytes_with_limit(sha256, bytes, MAX_BYTES_CACHE_BYTES);
+    }
+
+    fn insert_bytes_with_limit(&mut self, sha256: String, bytes: Arc<Vec<u8>>, max_bytes: usize) {
         let len = bytes.len();
-        if len > MAX_BYTES_CACHE_BYTES {
+        if len > max_bytes {
             return;
         }
         if let Some(old) = self.bytes_cache.remove(&sha256) {
-            self.bytes_cache_total = self.bytes_cache_total.saturating_sub(old.len());
+            self.bytes_cache_total = self.bytes_cache_total.saturating_sub(old.bytes.len());
         }
-        if self.bytes_cache_total.saturating_add(len) > MAX_BYTES_CACHE_BYTES {
-            // Simple bounded eviction to keep memory usage capped during long sessions.
-            self.bytes_cache.clear();
-            self.bytes_cache_total = 0;
+        while self.bytes_cache_total.saturating_add(len) > max_bytes {
+            let Some(oldest_key) = self
+                .bytes_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.bytes_cache.remove(&oldest_key) {
+                self.bytes_cache_total =
+                    self.bytes_cache_total.saturating_sub(evicted.bytes.len());
+            }
         }
+        let last_used = self.next_clock();
         self.bytes_cache_total += len;
-        self.bytes_cache.insert(sha256, bytes);
+        self.bytes_cache
+            .insert(sha256, CachedBlobBytes { bytes, last_used });
     }
 
-    fn get_bytes(&self, sha256: &str) -> Option<Arc<Vec<u8>>> {
-        self.bytes_cache.get(sha256).cloned()
+    fn get_bytes(&mut self, sha256: &str) -> Option<Arc<Vec<u8>>> {
+        let tick = self.next_clock();
+        let entry = self.bytes_cache.get_mut(sha256)?;
+        entry.last_used = tick;
+        Some(entry.bytes.clone())
     }
 }
 
@@ -319,6 +349,36 @@ pub(crate) fn encode_image_for_network(
         );
     }
 
+    let (target_w, target_h) = scaled_dimensions(width, height, MAX_IMAGE_WIRE_DIM_PX);
+    let needs_resize = target_w != width || target_h != height;
+
+    // Fast path: opaque RGBA image that already fits wire dimensions.
+    // Scan alpha first so we allocate only a single 0.75x RGB buffer for JPEG encoding.
+    if !bgra && !needs_resize && !raw_bytes.chunks_exact(4).any(|px| px[3] < 255) {
+        let rgb_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .context("image dimensions overflow")?;
+        let mut rgb = Vec::with_capacity(rgb_len);
+        for px in raw_bytes.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        let mut bytes = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY);
+        encoder
+            .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+            .context("failed to encode JPEG blob")?;
+        drop(rgb);
+        let sha256 = sha256_hex(&bytes);
+        return Ok(EncodedBlob {
+            sha256,
+            format: BlobFormat::Jpeg,
+            bytes,
+            pixel_width: width,
+            pixel_height: height,
+        });
+    }
+
     let mut rgba = Vec::with_capacity(expected_len);
     let mut has_transparency = false;
     for px in raw_bytes.chunks_exact(4) {
@@ -344,8 +404,7 @@ pub(crate) fn encode_image_for_network(
 
     let mut img =
         RgbaImage::from_raw(width, height, rgba).context("failed to build RGBA image buffer")?;
-    let (target_w, target_h) = scaled_dimensions(width, height, MAX_IMAGE_WIRE_DIM_PX);
-    if target_w != width || target_h != height {
+    if needs_resize {
         img = image::imageops::resize(&img, target_w, target_h, FilterType::Triangle);
     }
     let final_w = img.width();
@@ -673,6 +732,7 @@ fn encode_and_cache_bitmap_value(
         .decode(raw_b64)
         .context("bitmapimage invalid base64 data")?;
     let encoded = encode_image_for_network(&raw_bytes, width, height, bgra)?;
+    drop(raw_bytes);
     let meta = BlobMeta {
         sha256: encoded.sha256.clone(),
         format: encoded.format,
@@ -680,8 +740,8 @@ fn encode_and_cache_bitmap_value(
         pixel_height: encoded.pixel_height,
     };
     let bytes = Arc::new(encoded.bytes);
-    store.put_bytes(meta.sha256.clone(), bytes.clone());
     store.put_raw_meta(raw_hash, meta.clone());
+    store.put_bytes(meta.sha256.clone(), bytes.clone());
     Ok((meta, Some(bytes)))
 }
 
@@ -703,7 +763,6 @@ pub(crate) async fn prepare_outgoing_upserts(
         });
     }
     blocking::unblock(move || {
-        let original = upserts.clone();
         let mut out = BTreeMap::new();
         let mut skipped_too_large = Vec::new();
 
@@ -728,6 +787,7 @@ pub(crate) async fn prepare_outgoing_upserts(
                         // Cache was evicted after raw_to_meta hit; re-encode from original raw value.
                         let img = image_object_ref(&value).unwrap();
                         let raw_b64 = img.get("data").and_then(Value::as_str).unwrap();
+                        let raw_hash = hash_raw_data(raw_b64);
                         let width = img.get("pixel_width").and_then(Value::as_u64).unwrap_or(0) as u32;
                         let height = img.get("pixel_height").and_then(Value::as_u64).unwrap_or(0) as u32;
                         let bgra = matches!(
@@ -736,7 +796,9 @@ pub(crate) async fn prepare_outgoing_upserts(
                         );
                         let raw_bytes = BASE64_STANDARD.decode(raw_b64).context("invalid base64")?;
                         let encoded = encode_image_for_network(&raw_bytes, width, height, bgra)?;
+                        drop(raw_bytes);
                         let arc = Arc::new(encoded.bytes);
+                        store.put_raw_meta(raw_hash, meta.clone());
                         store.put_bytes(meta.sha256.clone(), arc.clone());
                         arc
                     }
@@ -770,8 +832,10 @@ pub(crate) async fn prepare_outgoing_upserts(
                             "Server does not expose /blobs endpoint (HTTP 404); falling back to inline images within 24 MiB"
                         );
                         store.mark_blobs_unsupported();
+                        // Return empty map so caller re-exports inline strokes from engine.store
+                        // without cloning the entire batch up front.
                         return Ok(PrepareResult {
-                            upserts: original,
+                            upserts: BTreeMap::new(),
                             skipped_too_large: Vec::new(),
                             blobs_unsupported: true,
                         });
@@ -1061,5 +1125,72 @@ mod tests {
         assert!(!is_room_expired_404_body(b"404: Not Found"));
         assert!(!is_room_expired_404_body(b"<html>404 Not Found</html>"));
         assert!(!is_room_expired_404_body(b""));
+    }
+
+    #[test]
+    fn bytes_cache_evicts_least_recently_used_entries() {
+        assert_eq!(MAX_BYTES_CACHE_BYTES, 64 * 1024 * 1024);
+
+        let mut cache = BlobStoreInner::default();
+        cache.insert_bytes_with_limit("a".to_owned(), Arc::new(vec![1; 4]), 10);
+        cache.insert_bytes_with_limit("b".to_owned(), Arc::new(vec![2; 4]), 10);
+        assert_eq!(cache.bytes_cache_total, 8);
+
+        // Touch `a` so `b` becomes the least recently used entry.
+        assert!(cache.get_bytes("a").is_some());
+
+        // Inserting `c` (4 bytes) exceeds 10 bytes, so `b` is evicted while `a` stays cached.
+        cache.insert_bytes_with_limit("c".to_owned(), Arc::new(vec![3; 4]), 10);
+        assert_eq!(cache.bytes_cache_total, 8);
+        assert!(cache.get_bytes("a").is_some());
+        assert!(cache.get_bytes("b").is_none());
+        assert!(cache.get_bytes("c").is_some());
+
+        // Entry larger than max_bytes is ignored without evicting existing entries.
+        cache.insert_bytes_with_limit("huge".to_owned(), Arc::new(vec![9; 11]), 10);
+        assert_eq!(cache.bytes_cache_total, 8);
+        assert!(cache.get_bytes("a").is_some());
+        assert!(cache.get_bytes("c").is_some());
+        assert!(cache.get_bytes("huge").is_none());
+
+        // Inserting a 7-byte entry evicts both `c` and `a` (since `c` was accessed before `a` above).
+        cache.insert_bytes_with_limit("d".to_owned(), Arc::new(vec![4; 7]), 10);
+        assert_eq!(cache.bytes_cache_total, 7);
+        assert!(cache.get_bytes("a").is_none());
+        assert!(cache.get_bytes("c").is_none());
+        assert!(cache.get_bytes("d").is_some());
+    }
+
+    #[test]
+    fn raw_to_meta_is_remembered_even_when_already_uploaded() {
+        let store = BlobStore::default();
+        let raw = solid_rgba(16, 16, 12, 34, 56, 255);
+        let raw_b64 = BASE64_STANDARD.encode(&raw);
+        let raw_hash = hash_raw_data(&raw_b64);
+
+        let stroke = bitmap_stroke_json(&raw_b64, 16, 16, 0.0);
+        let (meta1, _) = encode_and_cache_bitmap_value(&stroke, &store).unwrap();
+        store.mark_uploaded(&meta1.sha256);
+
+        // Encoding again after mark_uploaded must keep raw_to_meta populated.
+        let (meta2, _) = encode_and_cache_bitmap_value(&stroke, &store).unwrap();
+        assert_eq!(meta1.sha256, meta2.sha256);
+        assert!(store.get_raw_meta(raw_hash).is_some());
+    }
+
+    #[test]
+    fn opaque_fast_path_preserves_rgb_channel_order() {
+        let mut raw = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..(16 * 16) {
+            raw.extend_from_slice(&[210, 40, 15, 255]);
+        }
+        let blob = encode_image_for_network(&raw, 16, 16, false).unwrap();
+        assert_eq!(blob.format, BlobFormat::Jpeg);
+        let (decoded, w, h) = decode_blob_to_premul_rgba(&blob.bytes, &blob.sha256).unwrap();
+        assert_eq!((w, h), (16, 16));
+        assert!((decoded[0] as i16 - 210).abs() <= 8);
+        assert!((decoded[1] as i16 - 40).abs() <= 8);
+        assert!((decoded[2] as i16 - 15).abs() <= 8);
+        assert_eq!(decoded[3], 255);
     }
 }

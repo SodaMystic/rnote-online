@@ -81,6 +81,8 @@ pub(crate) fn connect(
     ws_url: String,
     client: String,
     since: u64,
+    nickname: Option<String>,
+    cursor_color: Option<String>,
 ) -> (WsHandle, smol::channel::Receiver<WsInbound>) {
     let (durable_tx, durable_rx) = smol::channel::unbounded();
     let (live_tx, live_rx) = smol::channel::bounded(LIVE_OUTBOUND_CAPACITY);
@@ -96,7 +98,14 @@ pub(crate) fn connect(
         .name("rnote-collab-ws".into())
         .spawn(move || {
             smol::block_on(run_ws_worker(
-                ws_url, client, since, durable_rx, live_rx, inbound_tx,
+                ws_url,
+                client,
+                since,
+                nickname,
+                cursor_color,
+                durable_rx,
+                live_rx,
+                inbound_tx,
             ));
         });
 
@@ -113,6 +122,8 @@ async fn run_ws_worker(
     ws_url: String,
     client: String,
     since: u64,
+    nickname: Option<String>,
+    cursor_color: Option<String>,
     durable_rx: smol::channel::Receiver<DurableCmd>,
     live_rx: smol::channel::Receiver<Vec<u8>>,
     inbound_tx: smol::channel::Sender<WsInbound>,
@@ -174,7 +185,7 @@ async fn run_ws_worker(
 
     let (mut ws_write, mut ws_read) = ws_stream.split();
 
-    let hello_json = match encode_hello(&client, since) {
+    let hello_json = match encode_hello(&client, since, nickname.as_deref(), cursor_color.as_deref()) {
         Ok(json) => json,
         Err(err) => {
             tracing::error!("Failed to encode WS hello: {err}");

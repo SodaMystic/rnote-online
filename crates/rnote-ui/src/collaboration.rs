@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{Read, Write},
     rc::Rc,
     sync::Arc,
@@ -37,6 +37,7 @@ const WS_DURABLE_CHECK_FALLBACK: Duration = Duration::from_millis(1000);
 const WS_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 const WS_RECONNECT_INITIAL: Duration = Duration::from_millis(200);
 const WS_RECONNECT_MAX: Duration = Duration::from_secs(3);
+const MAX_IMAGES_PER_BATCH: usize = 4;
 
 const TOAST_BLOB_TOO_LARGE: &str = "Не удалось отправить изображение: превышен лимит размера (16 МиБ / квота комнаты). Сеанс продолжается.";
 const TOAST_BLOBS_UNSUPPORTED: &str = "На сервере не обновлён API изображений (/blobs) — отправляю напрямую (до 24 МиБ). Обновите online/server.py для сжатия.";
@@ -104,16 +105,82 @@ struct EncodedBody {
 
 struct InFlightCommit {
     seq: u64,
-    /// Original pre-blobified upserts (kept for `409` resync and `supersede_parts`).
-    upserts: Arc<BTreeMap<String, Value>>,
+    /// Lightweight non-image upserts (kept for `409` resync and HTTP fallback).
+    non_image_upserts: Arc<BTreeMap<String, Value>>,
+    /// IDs of image strokes in this commit (re-exported from `engine.store` only on `409` / fallback).
+    image_ids: Arc<Vec<String>>,
     deletes: Arc<Vec<String>>,
     encoded: Arc<ws_proto::EncodedWsCommit>,
+}
+
+impl InFlightCommit {
+    fn all_upsert_ids(&self) -> Vec<String> {
+        let mut ids = Vec::with_capacity(self.non_image_upserts.len() + self.image_ids.len());
+        ids.extend(self.non_image_upserts.keys().cloned());
+        ids.extend(self.image_ids.iter().cloned());
+        ids
+    }
+}
+
+struct SupersedeKeys {
+    non_image_upserts: Arc<BTreeMap<String, Value>>,
+    image_ids: Arc<Vec<String>>,
+    deletes: Arc<Vec<String>>,
+}
+
+impl SupersedeKeys {
+    fn from_in_flight(f: &InFlightCommit) -> Self {
+        Self {
+            non_image_upserts: f.non_image_upserts.clone(),
+            image_ids: f.image_ids.clone(),
+            deletes: f.deletes.clone(),
+        }
+    }
+
+    fn apply_to(&self, pending: &mut PendingRemoteChanges) {
+        pending.supersede_parts(
+            self.non_image_upserts
+                .keys()
+                .map(String::as_str)
+                .chain(self.image_ids.iter().map(String::as_str)),
+            self.deletes.as_slice(),
+        );
+    }
+}
+
+struct PreparedBatch {
+    non_image_upserts: Arc<BTreeMap<String, Value>>,
+    image_ids: Arc<Vec<String>>,
+    wire_upserts: Arc<BTreeMap<String, Value>>,
+    deletes: Arc<Vec<String>>,
+}
+
+impl PreparedBatch {
+    fn all_upsert_ids(&self) -> Vec<String> {
+        let mut ids = Vec::with_capacity(self.non_image_upserts.len() + self.image_ids.len());
+        ids.extend(self.non_image_upserts.keys().cloned());
+        ids.extend(self.image_ids.iter().cloned());
+        ids
+    }
+}
+
+const CURSOR_COLOR_PRESETS: &[&str] = &[
+    "#3579dc", "#dc4765", "#269964", "#ac52c4", "#c47416", "#078b96",
+];
+
+fn rgba_to_hex(rgba: &gtk4::gdk::RGBA) -> String {
+    let r = (rgba.red().clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rgba.green().clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rgba.blue().clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02x}{g:02x}{b:02x}")
 }
 
 struct SyncContext {
     revision: u64,
     seq: u64,
     client: String,
+    nickname: Option<String>,
+    cursor_color: Option<String>,
     last_activity: Instant,
     last_local_change: Option<Instant>,
     consecutive_resyncs: u32,
@@ -122,13 +189,20 @@ struct SyncContext {
     in_flight: Option<InFlightCommit>,
     blobs: blobs::BlobStore,
     rejected_ids: BTreeSet<String>,
-    pending_initial_upserts: BTreeMap<String, Value>,
+    pending_initial_image_ids: VecDeque<String>,
 }
 
 impl SyncContext {
     fn filter_rejected_changes(&mut self, changes: StrokeChanges) -> StrokeChanges {
-        for id in &changes.deletes {
-            self.rejected_ids.remove(id);
+        if !changes.deletes.is_empty() {
+            for id in &changes.deletes {
+                self.rejected_ids.remove(id);
+            }
+            if !self.pending_initial_image_ids.is_empty() {
+                let deleted: BTreeSet<&str> = changes.deletes.iter().map(String::as_str).collect();
+                self.pending_initial_image_ids
+                    .retain(|id| !deleted.contains(id.as_str()));
+            }
         }
         if self.rejected_ids.is_empty() {
             return changes;
@@ -144,27 +218,44 @@ impl SyncContext {
         }
     }
 
-    fn take_pending_initial_and_merge(&mut self, mut changes: StrokeChanges) -> StrokeChanges {
-        if self.pending_initial_upserts.is_empty() {
-            return changes;
+    fn queue_pending_image_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        let mut iter = ids.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
         }
-        let mut initial = std::mem::take(&mut self.pending_initial_upserts);
-        for id in &changes.deletes {
-            initial.remove(id);
+        let mut existing: BTreeSet<String> =
+            self.pending_initial_image_ids.iter().cloned().collect();
+        for id in iter {
+            if !self.rejected_ids.contains(&id) && existing.insert(id.clone()) {
+                self.pending_initial_image_ids.push_back(id);
+            }
         }
-        for (id, value) in changes.upserts {
-            initial.insert(id, value);
-        }
-        changes.upserts = initial;
-        changes
     }
 
-    fn handle_non_fatal_413(&mut self, rejected_upserts: &BTreeMap<String, Value>) {
+    fn requeue_front_image_ids(&mut self, ids: &[String]) {
+        for id in ids.iter().rev() {
+            if !self.rejected_ids.contains(id)
+                && !self
+                    .pending_initial_image_ids
+                    .iter()
+                    .any(|existing| existing == id)
+            {
+                self.pending_initial_image_ids.push_front(id.clone());
+            }
+        }
+    }
+
+    fn handle_non_fatal_413(&mut self, rejected_ids: &[String]) {
         self.in_flight = None;
         self.has_unacked_local_changes = false;
         self.seq = self.seq.saturating_sub(1);
-        for id in rejected_upserts.keys() {
-            self.rejected_ids.insert(id.clone());
+        if !rejected_ids.is_empty() {
+            let rejected_set: BTreeSet<&str> = rejected_ids.iter().map(String::as_str).collect();
+            self.pending_initial_image_ids
+                .retain(|id| !rejected_set.contains(id.as_str()));
+            for id in rejected_ids {
+                self.rejected_ids.insert(id.clone());
+            }
         }
     }
 }
@@ -203,11 +294,15 @@ impl PendingRemoteChanges {
         }
     }
 
-    fn supersede_parts(&mut self, upserts: &BTreeMap<String, Value>, deletes: &[String]) {
+    fn supersede_parts<'a>(
+        &mut self,
+        upsert_ids: impl IntoIterator<Item = &'a str>,
+        deletes: &[String],
+    ) {
         if self.is_empty() {
             return;
         }
-        for id in upserts.keys() {
+        for id in upsert_ids {
             self.upserts.remove(id);
             self.deletes.remove(id);
         }
@@ -740,6 +835,191 @@ async fn get_attached_canvas(
     wait_for_root_attached(weak_canvas, running).await
 }
 
+fn split_changes_with_image_limit(
+    canvas: &RnCanvas,
+    state: &Rc<RefCell<CollaborationState>>,
+    ctx: &mut SyncContext,
+    changes: StrokeChanges,
+) -> anyhow::Result<(BTreeMap<String, Value>, BTreeMap<String, Value>, Vec<String>)> {
+    let mut non_images = BTreeMap::new();
+    let mut images = BTreeMap::new();
+
+    for (id, value) in changes.upserts {
+        if blobs::is_bitmapimage_stroke(&value) {
+            images.insert(id, value);
+        } else {
+            non_images.insert(id, value);
+        }
+    }
+
+    if !images.is_empty() && !ctx.pending_initial_image_ids.is_empty() {
+        ctx.pending_initial_image_ids
+            .retain(|id| !images.contains_key(id));
+    }
+
+    let max_images = if ctx.blobs.is_blobs_unsupported() {
+        1
+    } else {
+        MAX_IMAGES_PER_BATCH
+    };
+
+    if images.len() > max_images {
+        let extra_ids: Vec<String> = images.keys().skip(max_images).cloned().collect();
+        for id in &extra_ids {
+            images.remove(id);
+        }
+        ctx.queue_pending_image_ids(extra_ids);
+    }
+
+    let room = max_images.saturating_sub(images.len());
+    if room > 0 && !ctx.pending_initial_image_ids.is_empty() {
+        let mut to_export = Vec::with_capacity(room);
+        while to_export.len() < room {
+            let Some(id) = ctx.pending_initial_image_ids.pop_front() else {
+                break;
+            };
+            if !ctx.rejected_ids.contains(&id) && !images.contains_key(&id) {
+                to_export.push(id);
+            }
+        }
+        if !to_export.is_empty() {
+            let exported = state
+                .borrow()
+                .export_strokes_by_ids(&canvas.engine_ref(), &to_export)?;
+            for (id, value) in exported {
+                if blobs::is_bitmapimage_stroke(&value) {
+                    images.insert(id, value);
+                } else {
+                    non_images.insert(id, value);
+                }
+            }
+        }
+    }
+
+    Ok((non_images, images, changes.deletes))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_outgoing_batch(
+    agent: &ureq::Agent,
+    url: &str,
+    weak_canvas: &glib::WeakRef<RnCanvas>,
+    weak_window: &glib::WeakRef<RnAppWindow>,
+    running: &Rc<Cell<bool>>,
+    ctx: &mut SyncContext,
+    non_images: BTreeMap<String, Value>,
+    images: BTreeMap<String, Value>,
+    deletes: Arc<Vec<String>>,
+) -> anyhow::Result<Option<PreparedBatch>> {
+    let mut image_ids: Vec<String> = images.keys().cloned().collect();
+
+    let (non_image_upserts, wire_upserts, skipped_too_large) =
+        if !ctx.blobs.is_blobs_unsupported() && images.values().any(blobs::has_inline_bitmap_data) {
+            let prep = blobs::prepare_outgoing_upserts(
+                agent.clone(),
+                url.to_owned(),
+                images,
+                ctx.blobs.clone(),
+            )
+            .await?;
+            if !running.get() {
+                return Ok(None);
+            }
+            if prep.blobs_unsupported {
+                dispatch_warning_toast(weak_canvas, weak_window, TOAST_BLOBS_UNSUPPORTED);
+                // Legacy server without /blobs: re-queue images so they drain 1-by-1 inline
+                // through the 24 MiB pre-flight check without cloning the batch up front.
+                ctx.requeue_front_image_ids(&image_ids);
+                image_ids.clear();
+                let non_image_arc = Arc::new(non_images);
+                (non_image_arc.clone(), non_image_arc, Vec::new())
+            } else {
+                let non_image_arc = Arc::new(non_images);
+                let wire_arc = if non_image_arc.is_empty() {
+                    Arc::new(prep.upserts)
+                } else {
+                    let mut combined = (*non_image_arc).clone();
+                    combined.extend(prep.upserts);
+                    Arc::new(combined)
+                };
+                (non_image_arc, wire_arc, prep.skipped_too_large)
+            }
+        } else {
+            let non_image_arc = Arc::new(non_images);
+            let wire_arc = if images.is_empty() {
+                non_image_arc.clone()
+            } else {
+                let mut combined = (*non_image_arc).clone();
+                combined.extend(images);
+                Arc::new(combined)
+            };
+            (non_image_arc, wire_arc, Vec::new())
+        };
+
+    if !running.get() {
+        return Ok(None);
+    }
+    if !skipped_too_large.is_empty() {
+        let skipped_set: BTreeSet<&str> = skipped_too_large.iter().map(String::as_str).collect();
+        image_ids.retain(|id| !skipped_set.contains(id.as_str()));
+        for id in skipped_too_large {
+            ctx.rejected_ids.insert(id);
+        }
+        dispatch_warning_toast(weak_canvas, weak_window, TOAST_BLOB_TOO_LARGE);
+    }
+
+    Ok(Some(PreparedBatch {
+        non_image_upserts,
+        image_ids: Arc::new(image_ids),
+        wire_upserts,
+        deletes,
+    }))
+}
+
+fn export_resync_upserts(
+    weak_canvas: &glib::WeakRef<RnCanvas>,
+    state: &Rc<RefCell<CollaborationState>>,
+    mut base_non_images: BTreeMap<String, Value>,
+    in_flight_image_ids: &[String],
+    pending_initial_image_ids: &mut VecDeque<String>,
+) -> BTreeMap<String, Value> {
+    let mut ids_to_export: Vec<String> = Vec::with_capacity(
+        in_flight_image_ids.len() + pending_initial_image_ids.len(),
+    );
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for id in in_flight_image_ids {
+        if seen.insert(id.clone()) {
+            ids_to_export.push(id.clone());
+        }
+    }
+    for id in pending_initial_image_ids.drain(..) {
+        if seen.insert(id.clone()) {
+            ids_to_export.push(id);
+        }
+    }
+    if !ids_to_export.is_empty() {
+        if let Some(canvas) = weak_canvas.upgrade() {
+            match state
+                .borrow()
+                .export_strokes_by_ids(&canvas.engine_ref(), &ids_to_export)
+            {
+                Ok(exported) => {
+                    for (id, value) in exported {
+                        base_non_images.entry(id).or_insert(value);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to re-export image stroke(s) during 409 resync"
+                    );
+                }
+            }
+        }
+    }
+    base_non_images
+}
+
 fn try_apply_pending_remote(
     canvas: &RnCanvas,
     state: &Rc<RefCell<CollaborationState>>,
@@ -916,7 +1196,13 @@ async fn run_ws_session(
                 && reconnect_at.is_some_and(|at| now >= at)
             {
                 reconnect_at = None;
-                let (handle, rx) = ws_client::connect(ws_url.clone(), ctx.client.clone(), ctx.revision);
+                let (handle, rx) = ws_client::connect(
+                    ws_url.clone(),
+                    ctx.client.clone(),
+                    ctx.revision,
+                    ctx.nickname.clone(),
+                    ctx.cursor_color.clone(),
+                );
                 if let Some(canvas) = weak_canvas.upgrade() {
                     if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
                         session.live.attach_ws(handle.clone());
@@ -980,109 +1266,103 @@ async fn run_ws_session(
 
                 if !drawing
                     && ctx.in_flight.is_none()
-                    && (store_dirty || is_fallback_tick || !ctx.pending_initial_upserts.is_empty())
+                    && (store_dirty || is_fallback_tick || !ctx.pending_initial_image_ids.is_empty())
                 {
                     let changes = state.borrow_mut().changes(&canvas.engine_ref())?;
-                    let changes = ctx.take_pending_initial_and_merge(changes);
                     let changes = ctx.filter_rejected_changes(changes);
-                    if !changes.is_empty() {
-                        canvas.engine_mut().purge_trashed_strokes();
-                        drop(canvas);
+                    if !changes.is_empty() || !ctx.pending_initial_image_ids.is_empty() {
+                        let (non_images, images, deletes) =
+                            split_changes_with_image_limit(&canvas, state, ctx, changes)?;
+                        if !non_images.is_empty() || !images.is_empty() || !deletes.is_empty() {
+                            canvas.engine_mut().purge_trashed_strokes();
+                            drop(canvas);
 
-                        let deletes = Arc::new(changes.deletes);
-                        let (mut raw_upserts, wire_upserts, skipped_too_large) =
-                            if !ctx.blobs.is_blobs_unsupported()
-                                && changes.upserts.values().any(blobs::has_inline_bitmap_data)
-                            {
-                                let raw = changes.upserts.clone();
-                                let prep = blobs::prepare_outgoing_upserts(
-                                    agent.clone(),
-                                    url.to_owned(),
-                                    changes.upserts,
-                                    ctx.blobs.clone(),
-                                )
-                                .await?;
-                                if prep.blobs_unsupported {
-                                    dispatch_warning_toast(
-                                        weak_canvas,
-                                        weak_window,
-                                        TOAST_BLOBS_UNSUPPORTED,
-                                    );
-                                }
-                                (raw, Arc::new(prep.upserts), prep.skipped_too_large)
-                            } else {
-                                let arc = Arc::new(changes.upserts);
-                                (BTreeMap::new(), arc, Vec::new())
-                            };
-                        if !running.get() {
-                            return Ok(WsLoopOutcome::Stopped);
-                        }
-                        if !skipped_too_large.is_empty() {
-                            for id in &skipped_too_large {
-                                ctx.rejected_ids.insert(id.clone());
-                                raw_upserts.remove(id);
-                            }
-                            dispatch_warning_toast(weak_canvas, weak_window, TOAST_BLOB_TOO_LARGE);
-                        }
-                        if wire_upserts.is_empty() && deletes.is_empty() {
-                            next_durable_check = Instant::now() + WS_DURABLE_CHECK_FALLBACK;
-                            continue;
-                        }
-                        let raw_upserts = if raw_upserts.is_empty() && !wire_upserts.is_empty() {
-                            wire_upserts.clone()
-                        } else {
-                            Arc::new(raw_upserts)
-                        };
-
-                        let next_seq = ctx.seq + 1;
-                        let since = ctx.revision;
-                        let Some(encoded) = encode_ws_commit_async(
-                            next_seq,
-                            since,
-                            wire_upserts.clone(),
-                            deletes.clone(),
-                        )
-                        .await?
-                        else {
-                            ctx.seq = next_seq;
-                            ctx.handle_non_fatal_413(raw_upserts.as_ref());
-                            dispatch_warning_toast(
+                            let Some(batch) = prepare_outgoing_batch(
+                                agent,
+                                url,
                                 weak_canvas,
                                 weak_window,
-                                TOAST_COMMIT_TOO_LARGE,
-                            );
-                            next_durable_check = Instant::now() + WS_DURABLE_CHECK_FALLBACK;
-                            continue;
-                        };
-                        if !running.get() {
-                            return Ok(WsLoopOutcome::Stopped);
-                        }
-
-                        ctx.seq = next_seq;
-                        ctx.pending_remote
-                            .supersede_parts(raw_upserts.as_ref(), deletes.as_slice());
-                        let change_now = Instant::now();
-                        ctx.last_activity = change_now;
-                        ctx.last_local_change = Some(change_now);
-                        ctx.has_unacked_local_changes = true;
-
-                        if ws_ready {
-                            if let Some(handle) = &ws_handle {
-                                handle.send_commit(encoded.clone());
+                                running,
+                                ctx,
+                                non_images,
+                                images,
+                                Arc::new(deletes),
+                            )
+                            .await?
+                            else {
+                                return Ok(WsLoopOutcome::Stopped);
+                            };
+                            if batch.wire_upserts.is_empty() && batch.deletes.is_empty() {
+                                if !ctx.pending_initial_image_ids.is_empty() {
+                                    force_durable_check = true;
+                                } else {
+                                    next_durable_check = Instant::now() + WS_DURABLE_CHECK_FALLBACK;
+                                }
+                                continue;
                             }
-                        }
-                        ctx.in_flight = Some(InFlightCommit {
-                            seq: next_seq,
-                            upserts: raw_upserts,
-                            deletes,
-                            encoded,
-                        });
 
-                        if let Some(canvas) = get_attached_canvas(weak_canvas, running).await {
-                            try_apply_pending_remote(&canvas, state, ctx, true)?;
-                            next_durable_check = Instant::now() + WS_DURABLE_CHECK_FALLBACK;
+                            let next_seq = ctx.seq + 1;
+                            let since = ctx.revision;
+                            let Some(encoded) = encode_ws_commit_async(
+                                next_seq,
+                                since,
+                                batch.wire_upserts.clone(),
+                                batch.deletes.clone(),
+                            )
+                            .await?
+                            else {
+                                ctx.seq = next_seq;
+                                let rejected_ids = batch.all_upsert_ids();
+                                ctx.handle_non_fatal_413(&rejected_ids);
+                                dispatch_warning_toast(
+                                    weak_canvas,
+                                    weak_window,
+                                    TOAST_COMMIT_TOO_LARGE,
+                                );
+                                if !ctx.pending_initial_image_ids.is_empty() {
+                                    force_durable_check = true;
+                                } else {
+                                    next_durable_check = Instant::now() + WS_DURABLE_CHECK_FALLBACK;
+                                }
+                                continue;
+                            };
+                            if !running.get() {
+                                return Ok(WsLoopOutcome::Stopped);
+                            }
+
+                            ctx.seq = next_seq;
+                            ctx.pending_remote.supersede_parts(
+                                batch
+                                    .non_image_upserts
+                                    .keys()
+                                    .map(String::as_str)
+                                    .chain(batch.image_ids.iter().map(String::as_str)),
+                                batch.deletes.as_slice(),
+                            );
+                            let change_now = Instant::now();
+                            ctx.last_activity = change_now;
+                            ctx.last_local_change = Some(change_now);
+                            ctx.has_unacked_local_changes = true;
+
+                            if ws_ready {
+                                if let Some(handle) = &ws_handle {
+                                    handle.send_commit(encoded.clone());
+                                }
+                            }
+                            ctx.in_flight = Some(InFlightCommit {
+                                seq: next_seq,
+                                non_image_upserts: batch.non_image_upserts,
+                                image_ids: batch.image_ids,
+                                deletes: batch.deletes,
+                                encoded,
+                            });
+
+                            if let Some(canvas) = get_attached_canvas(weak_canvas, running).await {
+                                try_apply_pending_remote(&canvas, state, ctx, true)?;
+                                next_durable_check = Instant::now() + WS_DURABLE_CHECK_FALLBACK;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 } else if store_dirty {
                     // Re-arm dirty flag so changes are picked up as soon as drawing finishes.
@@ -1179,10 +1459,7 @@ async fn run_ws_session(
             let mut need_resync = false;
             let mut need_reconnect = false;
             let mut fatal_error: Option<anyhow::Error> = None;
-            let mut foreign_batches: Vec<(
-                Vec<ExchangeEvent>,
-                Option<(Arc<BTreeMap<String, Value>>, Arc<Vec<String>>)>,
-            )> = Vec::new();
+            let mut foreign_batches: Vec<(Vec<ExchangeEvent>, Option<SupersedeKeys>)> = Vec::new();
 
             for msg in batch {
                 match msg {
@@ -1254,7 +1531,7 @@ async fn run_ws_session(
                                 let supersede = ctx
                                     .in_flight
                                     .as_ref()
-                                    .map(|f| (f.upserts.clone(), f.deletes.clone()));
+                                    .map(SupersedeKeys::from_in_flight);
                                 foreign_batches.push((events, supersede));
                             }
                             ctx.revision = ctx.revision.max(welcome_rev);
@@ -1264,7 +1541,7 @@ async fn run_ws_session(
                                 && let Some(handle) = &ws_handle
                             {
                                 handle.send_commit(in_flight.encoded.clone());
-                            } else if !ctx.pending_initial_upserts.is_empty() {
+                            } else if !ctx.pending_initial_image_ids.is_empty() {
                                 force_durable_check = true;
                             }
                             next_live_flush = Instant::now();
@@ -1292,7 +1569,7 @@ async fn run_ws_session(
                                 let supersede = ctx
                                     .in_flight
                                     .as_ref()
-                                    .map(|f| (f.upserts.clone(), f.deletes.clone()));
+                                    .map(SupersedeKeys::from_in_flight);
                                 foreign_batches.push((events, supersede));
                             }
                             ctx.revision = ctx.revision.max(new_rev);
@@ -1338,13 +1615,16 @@ async fn run_ws_session(
                                     break;
                                 }
                                 413 => {
-                                    let rejected = match ctx.in_flight.as_ref() {
+                                    let rejected_ids = match ctx.in_flight.as_ref() {
                                         Some(f) if seq.is_none() || Some(f.seq) == seq => {
-                                            f.upserts.clone()
+                                            f.all_upsert_ids()
                                         }
-                                        _ => Arc::new(BTreeMap::new()),
+                                        _ => Vec::new(),
                                     };
-                                    ctx.handle_non_fatal_413(rejected.as_ref());
+                                    ctx.handle_non_fatal_413(&rejected_ids);
+                                    if !ctx.pending_initial_image_ids.is_empty() {
+                                        force_durable_check = true;
+                                    }
                                     dispatch_warning_toast(
                                         weak_canvas,
                                         weak_window,
@@ -1387,15 +1667,21 @@ async fn run_ws_session(
                     );
                 }
                 ctx.consecutive_resyncs += 1;
-                let (mut sent_upserts, sent_deletes) = match &ctx.in_flight {
-                    Some(f) => ((*f.upserts).clone(), f.deletes.clone()),
-                    None => (BTreeMap::new(), Arc::new(Vec::new())),
+                let (base_non_images, image_ids, sent_deletes) = match &ctx.in_flight {
+                    Some(f) => (
+                        (*f.non_image_upserts).clone(),
+                        f.image_ids.clone(),
+                        f.deletes.clone(),
+                    ),
+                    None => (BTreeMap::new(), Arc::new(Vec::new()), Arc::new(Vec::new())),
                 };
-                if !ctx.pending_initial_upserts.is_empty() {
-                    for (id, value) in std::mem::take(&mut ctx.pending_initial_upserts) {
-                        sent_upserts.entry(id).or_insert(value);
-                    }
-                }
+                let sent_upserts = export_resync_upserts(
+                    weak_canvas,
+                    state,
+                    base_non_images,
+                    image_ids.as_slice(),
+                    &mut ctx.pending_initial_image_ids,
+                );
                 if !perform_snapshot_resync(
                     agent,
                     url,
@@ -1449,9 +1735,8 @@ async fn run_ws_session(
                     return Ok(WsLoopOutcome::Stopped);
                 }
                 ctx.pending_remote.push_events(hydrated);
-                if let Some((upserts, deletes)) = supersede {
-                    ctx.pending_remote
-                        .supersede_parts(upserts.as_ref(), deletes.as_slice());
+                if let Some(supersede) = supersede {
+                    supersede.apply_to(&mut ctx.pending_remote);
                 }
             }
 
@@ -1506,58 +1791,76 @@ async fn run_http_session(
             break;
         };
 
-        let (local_upserts, sent_deletes) = if let Some(in_flight) = ctx.in_flight.take() {
-            // Preserve any uncommitted batch handed off from WS fallback.
-            ((*in_flight.upserts).clone(), in_flight.deletes)
-        } else {
-            let changes = state.borrow_mut().changes(&canvas.engine_ref())?;
-            let changes = ctx.take_pending_initial_and_merge(changes);
-            let changes = ctx.filter_rejected_changes(changes);
-            canvas.engine_mut().purge_trashed_strokes();
-            (changes.upserts, Arc::new(changes.deletes))
-        };
+        let (local_non_images, local_images, sent_deletes) =
+            if let Some(in_flight) = ctx.in_flight.take() {
+                // Preserve any uncommitted batch handed off from WS fallback.
+                let mut non_images = (*in_flight.non_image_upserts).clone();
+                let mut only_images = BTreeMap::new();
+                if !in_flight.image_ids.is_empty() {
+                    match state
+                        .borrow()
+                        .export_strokes_by_ids(&canvas.engine_ref(), in_flight.image_ids.as_slice())
+                    {
+                        Ok(exported) => {
+                            for (id, value) in exported {
+                                if blobs::is_bitmapimage_stroke(&value) {
+                                    only_images.insert(id, value);
+                                } else {
+                                    non_images.insert(id, value);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Failed to re-export in-flight image(s) for HTTP fallback"
+                            );
+                        }
+                    }
+                }
+                (non_images, only_images, in_flight.deletes)
+            } else {
+                let changes = state.borrow_mut().changes(&canvas.engine_ref())?;
+                let changes = ctx.filter_rejected_changes(changes);
+                canvas.engine_mut().purge_trashed_strokes();
+                let (non_images, images, deletes) =
+                    split_changes_with_image_limit(&canvas, state, ctx, changes)?;
+                (non_images, images, Arc::new(deletes))
+            };
         drop(canvas);
 
-        let (mut raw_upserts, wire_upserts, skipped_too_large) =
-            if !ctx.blobs.is_blobs_unsupported()
-                && local_upserts.values().any(blobs::has_inline_bitmap_data)
-            {
-                let raw = local_upserts.clone();
-                let prep = blobs::prepare_outgoing_upserts(
-                    agent.clone(),
-                    url.to_owned(),
-                    local_upserts,
-                    ctx.blobs.clone(),
-                )
-                .await?;
-                if prep.blobs_unsupported {
-                    dispatch_warning_toast(weak_canvas, weak_window, TOAST_BLOBS_UNSUPPORTED);
-                }
-                (raw, Arc::new(prep.upserts), prep.skipped_too_large)
-            } else {
-                let arc = Arc::new(local_upserts);
-                (BTreeMap::new(), arc, Vec::new())
-            };
-        if !running.get() {
+        let Some(batch) = prepare_outgoing_batch(
+            agent,
+            url,
+            weak_canvas,
+            weak_window,
+            running,
+            ctx,
+            local_non_images,
+            local_images,
+            sent_deletes,
+        )
+        .await?
+        else {
             break;
-        }
-        if !skipped_too_large.is_empty() {
-            for id in &skipped_too_large {
-                ctx.rejected_ids.insert(id.clone());
-                raw_upserts.remove(id);
-            }
-            dispatch_warning_toast(weak_canvas, weak_window, TOAST_BLOB_TOO_LARGE);
-        }
-        let raw_upserts = if raw_upserts.is_empty() && !wire_upserts.is_empty() {
-            wire_upserts.clone()
-        } else {
-            Arc::new(raw_upserts)
         };
+        if batch.wire_upserts.is_empty()
+            && batch.deletes.is_empty()
+            && !ctx.pending_initial_image_ids.is_empty()
+        {
+            continue;
+        }
 
-        let has_local_changes = !wire_upserts.is_empty() || !sent_deletes.is_empty();
+        let has_local_changes = !batch.wire_upserts.is_empty() || !batch.deletes.is_empty();
         if has_local_changes {
-            ctx.pending_remote
-                .supersede_parts(raw_upserts.as_ref(), sent_deletes.as_slice());
+            ctx.pending_remote.supersede_parts(
+                batch
+                    .non_image_upserts
+                    .keys()
+                    .map(String::as_str)
+                    .chain(batch.image_ids.iter().map(String::as_str)),
+                batch.deletes.as_slice(),
+            );
             let now = Instant::now();
             ctx.last_activity = now;
             ctx.last_local_change = Some(now);
@@ -1586,15 +1889,16 @@ async fn run_http_session(
             seq: ctx.seq,
             since: ctx.revision,
             wait,
-            upserts: wire_upserts.clone(),
-            deletes: sent_deletes.clone(),
+            upserts: batch.wire_upserts.clone(),
+            deletes: batch.deletes.clone(),
         })
         .await?;
         if !running.get() {
             break;
         }
         if !blobs::preflight_check_commit_size(raw_len, blobs::MAX_STATE_BYTES) {
-            ctx.handle_non_fatal_413(raw_upserts.as_ref());
+            let rejected_ids = batch.all_upsert_ids();
+            ctx.handle_non_fatal_413(&rejected_ids);
             dispatch_warning_toast(weak_canvas, weak_window, TOAST_COMMIT_TOO_LARGE);
             continue;
         }
@@ -1608,7 +1912,8 @@ async fn run_http_session(
                     reply
                 }
                 Err(err) if err.status == Some(413) && running.get() => {
-                    ctx.handle_non_fatal_413(raw_upserts.as_ref());
+                    let rejected_ids = batch.all_upsert_ids();
+                    ctx.handle_non_fatal_413(&rejected_ids);
                     dispatch_warning_toast(weak_canvas, weak_window, TOAST_SERVER_413);
                     glib::timeout_future(Duration::from_millis(100)).await;
                     continue;
@@ -1619,12 +1924,13 @@ async fn run_http_session(
                         && ctx.consecutive_resyncs < MAX_CONSECUTIVE_RESYNCS =>
                 {
                     ctx.consecutive_resyncs += 1;
-                    let mut resync_upserts = (*raw_upserts).clone();
-                    if !ctx.pending_initial_upserts.is_empty() {
-                        for (id, value) in std::mem::take(&mut ctx.pending_initial_upserts) {
-                            resync_upserts.entry(id).or_insert(value);
-                        }
-                    }
+                    let resync_upserts = export_resync_upserts(
+                        weak_canvas,
+                        state,
+                        (*batch.non_image_upserts).clone(),
+                        batch.image_ids.as_slice(),
+                        &mut ctx.pending_initial_image_ids,
+                    );
                     if !perform_snapshot_resync(
                         agent,
                         url,
@@ -1634,7 +1940,7 @@ async fn run_http_session(
                         state,
                         ctx,
                         &resync_upserts,
-                        sent_deletes.as_slice(),
+                        batch.deletes.as_slice(),
                     )
                     .await?
                     {
@@ -1705,16 +2011,129 @@ async fn connect_dialog(window: &RnAppWindow) {
     };
     let default_input =
         crate::localsettings::load_online_server_url().unwrap_or_else(|| "http://127.0.0.1:8787".to_owned());
+    let default_nickname = crate::localsettings::load_online_nickname().unwrap_or_default();
+    let default_color = crate::localsettings::load_online_cursor_color()
+        .and_then(|c| ws_proto::sanitize_color(&c));
+    let selected_color = Rc::new(RefCell::new(default_color.clone()));
+
     let entry = gtk4::Entry::builder()
         .text(&default_input)
         .placeholder_text("Адрес сервера или ссылка на комнату")
         .activates_default(true)
         .hexpand(true)
         .build();
+    let nickname_entry = gtk4::Entry::builder()
+        .text(&default_nickname)
+        .placeholder_text("Никнейм (необязательно)")
+        .max_length(ws_proto::MAX_NICKNAME_LEN as i32)
+        .activates_default(true)
+        .hexpand(true)
+        .build();
+
+    let color_label = gtk4::Label::builder()
+        .label(match &default_color {
+            Some(hex) => format!("Цвет: {hex}"),
+            None => "Цвет: авто".to_owned(),
+        })
+        .halign(gtk4::Align::Start)
+        .build();
+    let color_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    let color_dialog = gtk4::ColorDialog::builder()
+        .title("Цвет курсора")
+        .with_alpha(false)
+        .build();
+    let initial_rgba = default_color
+        .as_deref()
+        .and_then(|h| gtk4::gdk::RGBA::parse(h).ok())
+        .unwrap_or_else(|| gtk4::gdk::RGBA::parse(CURSOR_COLOR_PRESETS[0]).unwrap());
+    let color_btn = gtk4::ColorDialogButton::builder()
+        .dialog(&color_dialog)
+        .rgba(&initial_rgba)
+        .tooltip_text("Свой цвет курсора")
+        .build();
+
+    for &preset in CURSOR_COLOR_PRESETS {
+        let rgba = gtk4::gdk::RGBA::parse(preset).unwrap();
+        let dot = gtk4::DrawingArea::builder()
+            .content_width(18)
+            .content_height(18)
+            .build();
+        dot.set_draw_func(move |_, cx, w, h| {
+            let r = (w.min(h) as f64) * 0.5 - 1.0;
+            cx.arc(w as f64 * 0.5, h as f64 * 0.5, r, 0.0, std::f64::consts::TAU);
+            cx.set_source_rgba(rgba.red() as f64, rgba.green() as f64, rgba.blue() as f64, 1.0);
+            let _ = cx.fill_preserve();
+            cx.set_source_rgba(1.0, 1.0, 1.0, 0.65);
+            cx.set_line_width(1.0);
+            let _ = cx.stroke();
+        });
+        let swatch = gtk4::Button::builder()
+            .child(&dot)
+            .css_classes(["flat", "circular"])
+            .tooltip_text(preset)
+            .build();
+        swatch.connect_clicked(glib::clone!(
+            #[strong]
+            selected_color,
+            #[weak]
+            color_btn,
+            #[weak]
+            color_label,
+            move |_| {
+                if let Ok(parsed) = gtk4::gdk::RGBA::parse(preset) {
+                    color_btn.set_rgba(&parsed);
+                }
+                selected_color.replace(Some(preset.to_owned()));
+                color_label.set_label(&format!("Цвет: {preset}"));
+            }
+        ));
+        color_row.append(&swatch);
+    }
+
+    let auto_btn = gtk4::Button::builder()
+        .label("Авто")
+        .css_classes(["flat"])
+        .tooltip_text("Назначать цвет автоматически")
+        .build();
+    auto_btn.connect_clicked(glib::clone!(
+        #[strong]
+        selected_color,
+        #[weak]
+        color_label,
+        move |_| {
+            selected_color.replace(None);
+            color_label.set_label("Цвет: авто");
+        }
+    ));
+    color_btn.connect_rgba_notify(glib::clone!(
+        #[strong]
+        selected_color,
+        #[weak]
+        color_label,
+        move |btn| {
+            let hex = rgba_to_hex(&btn.rgba());
+            selected_color.replace(Some(hex.clone()));
+            color_label.set_label(&format!("Цвет: {hex}"));
+        }
+    ));
+    color_row.append(&color_btn);
+    color_row.append(&auto_btn);
+
+    let form = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(8)
+        .build();
+    form.append(&entry);
+    form.append(&nickname_entry);
+    form.append(&color_label);
+    form.append(&color_row);
     let dialog = adw::AlertDialog::builder()
         .heading("Совместное рисование")
         .body("Создать: поделиться копией текущей заметки в новой вкладке. Войти: открыть комнату в новой вкладке.\n\nСсылка даёт право читать и изменять рисунок. Через Интернет используйте HTTPS. Отмена/повтор во время сеанса отключены.")
-        .extra_child(&entry)
+        .extra_child(&form)
         .build();
     dialog.add_responses(&[
         ("cancel", "Отмена"),
@@ -1741,6 +2160,13 @@ async fn connect_dialog(window: &RnAppWindow) {
     }
     let create = response == "create";
     let input = entry.text().to_string();
+    let nickname = ws_proto::sanitize_nickname(&nickname_entry.text());
+    let cursor_color = selected_color
+        .borrow()
+        .as_deref()
+        .and_then(ws_proto::sanitize_color);
+    crate::localsettings::save_online_nickname(nickname.as_deref());
+    crate::localsettings::save_online_cursor_color(cursor_color.as_deref());
     if let Ok(validated) = validate_url(&input, !create) {
         let server_base = if create {
             validated
@@ -1752,7 +2178,7 @@ async fn connect_dialog(window: &RnAppWindow) {
         crate::localsettings::save_online_server_url(&server_base);
     }
     window.overlays().progressbar_start_pulsing();
-    let result = start(window, &canvas, &input, create).await;
+    let result = start(window, &canvas, &input, create, nickname, cursor_color).await;
     match result {
         Ok(()) => window.overlays().progressbar_finish(),
         Err(error) => {
@@ -1769,6 +2195,8 @@ async fn start(
     source_canvas: &RnCanvas,
     input: &str,
     create: bool,
+    nickname: Option<String>,
+    cursor_color: Option<String>,
 ) -> anyhow::Result<()> {
     let url = validate_url(input, !create)?;
     if create && source_canvas.root().is_none() {
@@ -1777,7 +2205,7 @@ async fn start(
     let agent = build_http_agent();
     let blob_store = blobs::BlobStore::default();
     let mut state = CollaborationState::default();
-    let (canvas, url, revision, pending_initial_upserts) = if create {
+    let (canvas, url, revision, pending_initial_image_ids) = if create {
         // Work from an isolated copy: the source note remains untouched and
         // edits made while the HTTP request is pending cannot be lost.
         let wrapper = window.new_canvas_wrapper();
@@ -1788,13 +2216,13 @@ async fn start(
         let canvas = wrapper.canvas();
         let all_strokes = state.seed(&canvas.engine_ref())?;
         // Seed non-image strokes first so creating a room from a note full of large
-        // images never triggers HTTP 413 on POST /rooms; images upload via the blob
-        // API on the first durable commit right after room creation.
+        // images never triggers HTTP 413 on POST /rooms; keep only image UUIDs queued
+        // and upload them in small chunks of MAX_IMAGES_PER_BATCH via export_strokes_by_ids.
         let mut initial_non_images = BTreeMap::new();
-        let mut initial_images = BTreeMap::new();
+        let mut initial_image_ids = VecDeque::new();
         for (id, value) in all_strokes {
             if blobs::is_bitmapimage_stroke(&value) {
-                initial_images.insert(id, value);
+                initial_image_ids.push_back(id);
             } else {
                 initial_non_images.insert(id, value);
             }
@@ -1829,7 +2257,7 @@ async fn start(
             combined_flags |= canvas.engine_mut().set_scale_factor(scale);
         }
         window.handle_widget_flags(combined_flags, &canvas);
-        (canvas, format!("{url}/rooms/{token}"), 0, initial_images)
+        (canvas, format!("{url}/rooms/{token}"), 0, initial_image_ids)
     } else {
         let snapshot: Snapshot = request(agent.clone(), url.clone(), None).await?;
         if snapshot.protocol != 1 {
@@ -1866,7 +2294,7 @@ async fn start(
             flags |= canvas.engine_mut().set_scale_factor(scale);
         }
         window.handle_widget_flags(flags, &canvas);
-        (canvas, url, snapshot.revision, BTreeMap::new())
+        (canvas, url, snapshot.revision, VecDeque::new())
     };
 
     let running = Rc::new(Cell::new(true));
@@ -1905,6 +2333,8 @@ async fn start(
             revision,
             seq: 0,
             client,
+            nickname,
+            cursor_color,
             last_activity: Instant::now(),
             last_local_change: None,
             consecutive_resyncs: 0,
@@ -1913,7 +2343,7 @@ async fn start(
             in_flight: None,
             blobs: blob_store,
             rejected_ids: BTreeSet::new(),
-            pending_initial_upserts,
+            pending_initial_image_ids,
         };
 
         let result: anyhow::Result<()> = async {
@@ -1940,6 +2370,8 @@ async fn start(
                             &canvas,
                             &url,
                             ctx.client.clone(),
+                            ctx.nickname.clone(),
+                            ctx.cursor_color.clone(),
                             running.clone(),
                         );
                     }
@@ -1969,6 +2401,7 @@ async fn start(
             if let Some(canvas) = canvas {
                 has_unsent_local_changes = result.is_err()
                     && (ctx.has_unacked_local_changes
+                        || !ctx.pending_initial_image_ids.is_empty()
                         || canvas.engine_ref().active_brush().is_some()
                         || state
                             .borrow_mut()
@@ -2110,13 +2543,15 @@ mod tests {
     fn non_fatal_413_rewinds_seq_and_tracks_rejected_ids_until_deleted() {
         use super::{PendingRemoteChanges, StrokeChanges, SyncContext, blobs};
         use serde_json::json;
-        use std::collections::{BTreeMap, BTreeSet};
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
         use std::time::Instant;
 
         let mut ctx = SyncContext {
             revision: 3,
             seq: 5,
             client: "client-a".to_owned(),
+            nickname: None,
+            cursor_color: None,
             last_activity: Instant::now(),
             last_local_change: None,
             consecutive_resyncs: 0,
@@ -2125,17 +2560,19 @@ mod tests {
             in_flight: None,
             blobs: blobs::BlobStore::default(),
             rejected_ids: BTreeSet::new(),
-            pending_initial_upserts: BTreeMap::new(),
+            pending_initial_image_ids: VecDeque::from(["img-1".to_owned(), "img-2".to_owned()]),
         };
 
-        let mut rejected = BTreeMap::new();
-        rejected.insert("img-1".to_owned(), json!({"stroke": {}}));
-        ctx.handle_non_fatal_413(&rejected);
+        ctx.handle_non_fatal_413(&["img-1".to_owned()]);
 
         assert_eq!(ctx.seq, 4);
         assert!(!ctx.has_unacked_local_changes);
         assert!(ctx.in_flight.is_none());
         assert!(ctx.rejected_ids.contains("img-1"));
+        assert_eq!(
+            ctx.pending_initial_image_ids,
+            VecDeque::from(["img-2".to_owned()])
+        );
 
         // Subsequent edit to rejected ID is suppressed while another stroke still syncs.
         let filtered = ctx.filter_rejected_changes(StrokeChanges {

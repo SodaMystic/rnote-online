@@ -64,6 +64,8 @@ pub(crate) struct LocalSettings {
     pub(crate) document_config_preset: Option<DocumentConfig>,
 
     pub(crate) online_server_url: Option<String>,
+    pub(crate) online_nickname: Option<String>,
+    pub(crate) online_cursor_color: Option<String>,
 }
 
 impl Default for LocalSettings {
@@ -114,6 +116,8 @@ impl Default for LocalSettings {
             document_config_preset: None,
 
             online_server_url: None,
+            online_nickname: None,
+            online_cursor_color: None,
         }
     }
 }
@@ -200,6 +204,50 @@ pub(crate) fn save_online_server_url(server_url: &str) {
     settings.online_server_url = Some(trimmed.to_owned());
     if let Err(err) = save_to_path(&path, &settings) {
         warn!("Failed to persist online server URL: {err:?}");
+    }
+}
+
+pub(crate) fn load_online_nickname() -> Option<String> {
+    let path = settings_file_path().ok()?;
+    load_from_path(&path)
+        .online_nickname
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn save_online_nickname(nickname: Option<&str>) {
+    let normalized = nickname.map(str::trim).filter(|s| !s.is_empty());
+    let Ok(path) = settings_file_path() else {
+        return;
+    };
+    let mut settings = load_from_path(&path);
+    if settings.online_nickname.as_deref() == normalized {
+        return;
+    }
+    settings.online_nickname = normalized.map(str::to_owned);
+    if let Err(err) = save_to_path(&path, &settings) {
+        warn!("Failed to persist online nickname: {err:?}");
+    }
+}
+
+pub(crate) fn load_online_cursor_color() -> Option<String> {
+    let path = settings_file_path().ok()?;
+    load_from_path(&path)
+        .online_cursor_color
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn save_online_cursor_color(color: Option<&str>) {
+    let normalized = color.map(str::trim).filter(|s| !s.is_empty());
+    let Ok(path) = settings_file_path() else {
+        return;
+    };
+    let mut settings = load_from_path(&path);
+    if settings.online_cursor_color.as_deref() == normalized {
+        return;
+    }
+    settings.online_cursor_color = normalized.map(str::to_owned);
+    if let Err(err) = save_to_path(&path, &settings) {
+        warn!("Failed to persist online cursor color: {err:?}");
     }
 }
 

@@ -213,6 +213,10 @@ struct Poll<'a> {
     client: &'a str,
     seq: u64,
     since: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<&'a str>,
     events: Vec<Event>,
 }
 
@@ -313,6 +317,8 @@ pub(super) fn start_http_fallback(
     canvas: &RnCanvas,
     url: &str,
     client: String,
+    nickname: Option<String>,
+    cursor_color: Option<String>,
     running: Rc<Cell<bool>>,
 ) {
     if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
@@ -355,6 +361,8 @@ pub(super) fn start_http_fallback(
                     client: &client,
                     seq,
                     since,
+                    name: nickname.as_deref(),
+                    color: cursor_color.as_deref(),
                     events,
                 },
             )
@@ -420,6 +428,8 @@ pub(super) fn start_http_fallback(
                 client: &client,
                 seq: seq + 1,
                 since,
+                name: nickname.as_deref(),
+                color: cursor_color.as_deref(),
                 events: vec![Event::Leave],
             },
         )

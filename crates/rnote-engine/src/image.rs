@@ -115,7 +115,7 @@ impl From<image::DynamicImage> for Image {
         let pixel_width = dynamic_image.width();
         let pixel_height = dynamic_image.height();
         let memory_format = ImageMemoryFormat::R8g8b8a8Premultiplied;
-        let data = glib::Bytes::from_owned(dynamic_image.into_rgba8().to_vec());
+        let data = glib::Bytes::from_owned(dynamic_image.into_rgba8().into_raw());
         let bounds = Aabb::new(
             Vector2::ZERO,
             Vector2::new(pixel_width as f64, pixel_height as f64),

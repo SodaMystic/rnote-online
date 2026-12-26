@@ -121,6 +121,178 @@ fn trail_doc_bounds(trail: &VecDeque<(Point, Instant)>) -> Option<(Vector2, Vect
 
 /// Draw a live ink preview with local quadratic midpoint Bézier smoothing.
 /// Batches consecutive segments with similar pressure width into fewer `cx.stroke()` calls.
+const EDGE_MARGIN: f64 = 28.0;
+const MAX_EDGE_LABEL_CHARS: usize = 14;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EdgeIndicator {
+    /// Anchor position in surface coordinates (inset from viewport edges).
+    x: f64,
+    y: f64,
+    /// Direction angle (radians) from viewport center toward the off-screen cursor.
+    angle: f64,
+}
+
+fn compute_edge_indicator(
+    cursor_sx: f64,
+    cursor_sy: f64,
+    view_w: f64,
+    view_h: f64,
+    margin: f64,
+) -> Option<EdgeIndicator> {
+    if view_w <= 0.0 || view_h <= 0.0 {
+        return None;
+    }
+    if cursor_sx >= 0.0 && cursor_sx <= view_w && cursor_sy >= 0.0 && cursor_sy <= view_h {
+        return None;
+    }
+    if !cursor_sx.is_finite() || !cursor_sy.is_finite() {
+        return None;
+    }
+    let cx = view_w * 0.5;
+    let cy = view_h * 0.5;
+    let dx = cursor_sx - cx;
+    let dy = cursor_sy - cy;
+    if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+        return None;
+    }
+    let mx = margin.min(view_w * 0.45);
+    let my = margin.min(view_h * 0.45);
+    let tx = if dx.abs() > 1e-6 {
+        (cx - mx) / dx.abs()
+    } else {
+        f64::INFINITY
+    };
+    let ty = if dy.abs() > 1e-6 {
+        (cy - my) / dy.abs()
+    } else {
+        f64::INFINITY
+    };
+    let t = tx.min(ty);
+    Some(EdgeIndicator {
+        x: cx + dx * t,
+        y: cy + dy * t,
+        angle: dy.atan2(dx),
+    })
+}
+
+fn truncate_label(name: &str, max_chars: usize) -> String {
+    let mut chars = name.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut out: String = collected
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        out.push('…');
+        out
+    } else {
+        collected
+    }
+}
+
+fn rounded_rect(cx: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let pi = std::f64::consts::PI;
+    cx.new_sub_path();
+    cx.arc(x + w - r, y + r, r, -pi * 0.5, 0.0);
+    cx.arc(x + w - r, y + h - r, r, 0.0, pi * 0.5);
+    cx.arc(x + r, y + h - r, r, pi * 0.5, pi);
+    cx.arc(x + r, y + r, r, pi, pi * 1.5);
+    cx.close_path();
+}
+
+fn draw_offscreen_indicator(
+    snapshot: &gtk4::Snapshot,
+    surface_bounds: Aabb,
+    indicator: EdgeIndicator,
+    name: &str,
+    rgba: [f64; 4],
+    alpha: f64,
+) -> Result<(), cairo::Error> {
+    let label = truncate_label(name, MAX_EDGE_LABEL_CHARS);
+    let cos = indicator.angle.cos();
+    let sin = indicator.angle.sin();
+    let tip_offset = 14.0;
+    let tip_x = indicator.x + cos * tip_offset;
+    let tip_y = indicator.y + sin * tip_offset;
+
+    // Shift the pill inward along the opposite vector so the name stays inside the canvas.
+    let est_half_w = (label.chars().count() as f64 * 4.5 + 18.0).clamp(24.0, 90.0);
+    let est_half_h = 12.0;
+    let margin = 10.0;
+    let view_w = surface_bounds.maxs.x;
+    let view_h = surface_bounds.maxs.y;
+    let center_x = (indicator.x - cos * (est_half_w * 0.45 + 6.0))
+        .clamp((est_half_w + margin).min(view_w * 0.5), (view_w - est_half_w - margin).max(view_w * 0.5));
+    let center_y = (indicator.y - sin * (est_half_h + 10.0))
+        .clamp((est_half_h + margin).min(view_h * 0.5), (view_h - est_half_h - margin).max(view_h * 0.5));
+
+    let clip_pad_x = est_half_w + 32.0;
+    let clip_pad_y = 40.0;
+    let rect = Aabb::new_positive(
+        Vector2::new(
+            (center_x - clip_pad_x).min(tip_x - 16.0),
+            (center_y - clip_pad_y).min(tip_y - 16.0),
+        ),
+        Vector2::new(
+            (center_x + clip_pad_x).max(tip_x + 16.0),
+            (center_y + clip_pad_y).max(tip_y + 16.0),
+        ),
+    );
+    let Some(mut clipped) = rect.intersection(&surface_bounds) else {
+        return Ok(());
+    };
+    clipped = clipped.ceil();
+    clipped.ensure_positive();
+    let ext = clipped.extents();
+    if ext.x <= 0.0 || ext.y <= 0.0 {
+        return Ok(());
+    }
+
+    snapshot.save();
+    let cx = snapshot.append_cairo(&gtk4::graphene::Rect::from_p2d_aabb(clipped));
+    cx.set_line_cap(cairo::LineCap::Round);
+    cx.set_line_join(cairo::LineJoin::Round);
+
+    // Directional chevron arrow at the viewport edge.
+    cx.save()?;
+    cx.translate(indicator.x, indicator.y);
+    cx.rotate(indicator.angle);
+    cx.move_to(tip_offset, 0.0);
+    cx.line_to(-2.0, -7.5);
+    cx.line_to(1.5, 0.0);
+    cx.line_to(-2.0, 7.5);
+    cx.close_path();
+    set_rgba(&cx, rgba, 0.95 * alpha);
+    cx.fill_preserve()?;
+    cx.set_source_rgba(1.0, 1.0, 1.0, 0.95 * alpha);
+    cx.set_line_width(1.2);
+    cx.stroke()?;
+    cx.restore()?;
+
+    // Compact rounded pill with peer name kept safely inside the viewport.
+    cx.set_font_size(11.5);
+    let text_ext = cx.text_extents(&label)?;
+    let pill_w = text_ext.x_advance() + 14.0;
+    let pill_h = 20.0;
+    let pill_x = (center_x - pill_w * 0.5).clamp(6.0, (view_w - pill_w - 6.0).max(6.0));
+    let pill_y = (center_y - pill_h * 0.5).clamp(6.0, (view_h - pill_h - 6.0).max(6.0));
+    rounded_rect(&cx, pill_x, pill_y, pill_w, pill_h, 10.0);
+    set_rgba(&cx, rgba, 0.92 * alpha);
+    cx.fill_preserve()?;
+    cx.set_source_rgba(1.0, 1.0, 1.0, 0.9 * alpha);
+    cx.set_line_width(1.2);
+    cx.stroke()?;
+
+    cx.move_to(pill_x + 7.0, pill_y + 14.0);
+    cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
+    cx.show_text(&label)?;
+
+    snapshot.restore();
+    Ok(())
+}
+
 fn draw_preview(cx: &cairo::Context, preview: &Preview) -> Result<(), cairo::Error> {
     let pts = &preview.points;
     if pts.is_empty() {
@@ -296,6 +468,7 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
     // Avoids allocating a full-screen Cairo surface every frame (and skips Cairo completely
     // when remote peers are idle/faded/offscreen).
     let mut dirty_surface: Option<Aabb> = None;
+    let mut offscreen_cursors = Vec::new();
 
     for peer in &live.peers {
         let Some(overlay) = live.overlays.get(&peer.client) else {
@@ -342,20 +515,28 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
             }
         }
         if let Some(cursor) = overlay.cursor.as_ref()
-            && let Some(([x, y], _)) = cursor.sample(now)
+            && let Some(([x, y], alpha)) = cursor.sample(now)
         {
-            let rect = doc_rect_to_surface(
-                Vector2::new(x, y),
-                Vector2::new(x, y),
-                offset,
-                zoom,
-                16.0,
-                16.0,
-                260.0,
-                44.0,
-            );
-            if let Some(clipped) = rect.intersection(&surface_bounds) {
-                merge_bounds(&mut dirty_surface, clipped);
+            let sx = x * zoom - offset.x;
+            let sy = y * zoom - offset.y;
+            if let Some(indicator) =
+                compute_edge_indicator(sx, sy, surface_size.x, surface_size.y, EDGE_MARGIN)
+            {
+                offscreen_cursors.push((peer, indicator, alpha));
+            } else {
+                let rect = doc_rect_to_surface(
+                    Vector2::new(x, y),
+                    Vector2::new(x, y),
+                    offset,
+                    zoom,
+                    16.0,
+                    16.0,
+                    260.0,
+                    44.0,
+                );
+                if let Some(clipped) = rect.intersection(&surface_bounds) {
+                    merge_bounds(&mut dirty_surface, clipped);
+                }
             }
         }
     }
@@ -367,123 +548,167 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
         }
     }
 
-    let Some(mut bounds_on_surface) = dirty_surface else {
-        return Ok(());
-    };
-    bounds_on_surface = bounds_on_surface.ceil();
-    bounds_on_surface.ensure_positive();
-    let extents = bounds_on_surface.extents();
-    if extents.x <= 0.0 || extents.y <= 0.0 {
-        return Ok(());
+    if let Some(mut bounds_on_surface) = dirty_surface {
+        bounds_on_surface = bounds_on_surface.ceil();
+        bounds_on_surface.ensure_positive();
+        let extents = bounds_on_surface.extents();
+        if extents.x > 0.0 && extents.y > 0.0 {
+            // IMPORTANT: Never wrap `snapshot.append_cairo` in `snapshot.transform(camera_transform)`!
+            // GTK4's `gtk_snapshot_append_cairo` applies scale+translate in the wrong order when
+            // zoom != 1.0, shifting Cairo drawings by `-offset * (zoom - 1)` relative to GSK nodes.
+            // Match `DrawableOnDoc::draw_on_doc_to_gtk_snapshot`: append in surface coords and apply
+            // the camera transform directly on the Cairo context (`translate(-offset)` then `scale(zoom)`).
+            snapshot.save();
+            let cx = snapshot.append_cairo(&gtk4::graphene::Rect::from_p2d_aabb(bounds_on_surface));
+            cx.translate(-offset.x, -offset.y);
+            cx.scale(zoom, zoom);
+            cx.set_line_cap(cairo::LineCap::Round);
+            cx.set_line_join(cairo::LineJoin::Round);
+
+            for peer in &live.peers {
+                let Some(overlay) = live.overlays.get(&peer.client) else {
+                    continue;
+                };
+                for (id, preview) in &overlay.previews {
+                    if durable.contains_durable_id(id) || preview.points.is_empty() {
+                        continue;
+                    }
+                    let pad = (preview.width * zoom).max(4.0) + 4.0;
+                    let rect = doc_rect_to_surface(
+                        Vector2::new(preview.bounds[0], preview.bounds[1]),
+                        Vector2::new(preview.bounds[2], preview.bounds[3]),
+                        offset,
+                        zoom,
+                        pad,
+                        pad,
+                        pad,
+                        pad,
+                    );
+                    if !rect.intersects(&bounds_on_surface) {
+                        continue;
+                    }
+                    draw_preview(&cx, preview)?;
+                }
+                if let Some((mode, [x0, y0, x1, y1], _)) = overlay.activity {
+                    set_rgba(&cx, peer.rgba, 0.85);
+                    cx.set_line_width(1.5 / zoom);
+                    cx.set_dash(&[5.0 / zoom, 3.0 / zoom], 0.0);
+                    cx.rectangle(x0, y0, x1 - x0, y1 - y0);
+                    cx.stroke()?;
+                    cx.set_dash(&[], 0.0);
+                    cx.set_font_size(12.0 / zoom);
+                    cx.move_to(x0, y0 - 3.0 / zoom);
+                    let activity = match mode {
+                        Mode::Text => "Текст",
+                        Mode::Select => "Выделение",
+                    };
+                    cx.show_text(&format!("{} · {activity}", peer.name))?;
+                }
+                if !overlay.laser.is_empty() {
+                    laser(&cx, &overlay.laser, peer.rgba, zoom, now)?;
+                }
+                if let Some(cursor) = overlay.cursor.as_ref()
+                    && let Some(([x, y], alpha)) = cursor.sample(now)
+                {
+                    let sx = x * zoom - offset.x;
+                    let sy = y * zoom - offset.y;
+                    if compute_edge_indicator(sx, sy, surface_size.x, surface_size.y, EDGE_MARGIN)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let tool = cursor.tool();
+                    cx.save()?;
+                    cx.translate(x, y);
+                    cx.scale(1.0 / zoom, 1.0 / zoom);
+
+                    if tool == Tool::Eraser {
+                        cx.arc(0.0, 0.0, 10.0, 0.0, std::f64::consts::TAU);
+                        set_rgba(&cx, peer.rgba, 0.14 * alpha);
+                        cx.fill_preserve()?;
+                        set_rgba(&cx, peer.rgba, 0.75 * alpha);
+                        cx.set_line_width(1.5);
+                        cx.stroke()?;
+                    }
+
+                    cx.move_to(0.0, 0.0);
+                    cx.line_to(5.0, 16.0);
+                    cx.line_to(9.0, 10.0);
+                    cx.line_to(15.0, 8.0);
+                    cx.close_path();
+                    set_rgba(&cx, peer.rgba, alpha);
+                    cx.fill_preserve()?;
+                    cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
+                    cx.set_line_width(1.0);
+                    cx.stroke()?;
+
+                    cx.set_font_size(12.0);
+                    let badge = match tool_hint(tool) {
+                        Some(hint) => format!("{} · {hint}", peer.name),
+                        None => peer.name.clone(),
+                    };
+                    let extents = cx.text_extents(&badge)?;
+                    set_rgba(&cx, peer.rgba, 0.95 * alpha);
+                    cx.rectangle(11.0, 12.0, extents.x_advance() + 8.0, 18.0);
+                    cx.fill()?;
+                    cx.move_to(15.0, 25.0);
+                    cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
+                    cx.show_text(&badge)?;
+                    cx.restore()?;
+                }
+            }
+
+            if !live.local_laser.is_empty() {
+                let local_rgba = live
+                    .peers
+                    .iter()
+                    .find(|p| p.client == live.client)
+                    .map_or(DEFAULT_LOCAL_LASER_RGBA, |p| p.rgba);
+                laser(&cx, &live.local_laser, local_rgba, zoom, now)?;
+            }
+
+            snapshot.restore();
+        }
     }
 
-    // IMPORTANT: Never wrap `snapshot.append_cairo` in `snapshot.transform(camera_transform)`!
-    // GTK4's `gtk_snapshot_append_cairo` applies scale+translate in the wrong order when
-    // zoom != 1.0, shifting Cairo drawings by `-offset * (zoom - 1)` relative to GSK nodes.
-    // Match `DrawableOnDoc::draw_on_doc_to_gtk_snapshot`: append in surface coords and apply
-    // the camera transform directly on the Cairo context (`translate(-offset)` then `scale(zoom)`).
-    snapshot.save();
-    let cx = snapshot.append_cairo(&gtk4::graphene::Rect::from_p2d_aabb(bounds_on_surface));
-    cx.translate(-offset.x, -offset.y);
-    cx.scale(zoom, zoom);
-    cx.set_line_cap(cairo::LineCap::Round);
-    cx.set_line_join(cairo::LineJoin::Round);
-
-    for peer in &live.peers {
-        let Some(overlay) = live.overlays.get(&peer.client) else {
-            continue;
-        };
-        for (id, preview) in &overlay.previews {
-            if durable.contains_durable_id(id) || preview.points.is_empty() {
-                continue;
-            }
-            let pad = (preview.width * zoom).max(4.0) + 4.0;
-            let rect = doc_rect_to_surface(
-                Vector2::new(preview.bounds[0], preview.bounds[1]),
-                Vector2::new(preview.bounds[2], preview.bounds[3]),
-                offset,
-                zoom,
-                pad,
-                pad,
-                pad,
-                pad,
-            );
-            if !rect.intersects(&bounds_on_surface) {
-                continue;
-            }
-            draw_preview(&cx, preview)?;
-        }
-        if let Some((mode, [x0, y0, x1, y1], _)) = overlay.activity {
-            set_rgba(&cx, peer.rgba, 0.85);
-            cx.set_line_width(1.5 / zoom);
-            cx.set_dash(&[5.0 / zoom, 3.0 / zoom], 0.0);
-            cx.rectangle(x0, y0, x1 - x0, y1 - y0);
-            cx.stroke()?;
-            cx.set_dash(&[], 0.0);
-            cx.set_font_size(12.0 / zoom);
-            cx.move_to(x0, y0 - 3.0 / zoom);
-            let activity = match mode {
-                Mode::Text => "Текст",
-                Mode::Select => "Выделение",
-            };
-            cx.show_text(&format!("{} · {activity}", peer.name))?;
-        }
-        if !overlay.laser.is_empty() {
-            laser(&cx, &overlay.laser, peer.rgba, zoom, now)?;
-        }
-        if let Some(cursor) = overlay.cursor.as_ref()
-            && let Some(([x, y], alpha)) = cursor.sample(now)
-        {
-            let tool = cursor.tool();
-            cx.save()?;
-            cx.translate(x, y);
-            cx.scale(1.0 / zoom, 1.0 / zoom);
-
-            if tool == Tool::Eraser {
-                cx.arc(0.0, 0.0, 10.0, 0.0, std::f64::consts::TAU);
-                set_rgba(&cx, peer.rgba, 0.14 * alpha);
-                cx.fill_preserve()?;
-                set_rgba(&cx, peer.rgba, 0.75 * alpha);
-                cx.set_line_width(1.5);
-                cx.stroke()?;
-            }
-
-            cx.move_to(0.0, 0.0);
-            cx.line_to(5.0, 16.0);
-            cx.line_to(9.0, 10.0);
-            cx.line_to(15.0, 8.0);
-            cx.close_path();
-            set_rgba(&cx, peer.rgba, alpha);
-            cx.fill_preserve()?;
-            cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
-            cx.set_line_width(1.0);
-            cx.stroke()?;
-
-            cx.set_font_size(12.0);
-            let badge = match tool_hint(tool) {
-                Some(hint) => format!("{} · {hint}", peer.name),
-                None => peer.name.clone(),
-            };
-            let extents = cx.text_extents(&badge)?;
-            set_rgba(&cx, peer.rgba, 0.95 * alpha);
-            cx.rectangle(11.0, 12.0, extents.x_advance() + 8.0, 18.0);
-            cx.fill()?;
-            cx.move_to(15.0, 25.0);
-            cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
-            cx.show_text(&badge)?;
-            cx.restore()?;
-        }
+    for (peer, indicator, alpha) in offscreen_cursors {
+        draw_offscreen_indicator(snapshot, surface_bounds, indicator, &peer.name, peer.rgba, alpha)?;
     }
-
-    if !live.local_laser.is_empty() {
-        let local_rgba = live
-            .peers
-            .iter()
-            .find(|p| p.client == live.client)
-            .map_or(DEFAULT_LOCAL_LASER_RGBA, |p| p.rgba);
-        laser(&cx, &live.local_laser, local_rgba, zoom, now)?;
-    }
-
-    snapshot.restore();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_indicator_returns_none_inside_viewport() {
+        assert_eq!(compute_edge_indicator(100.0, 200.0, 800.0, 600.0, 28.0), None);
+        assert_eq!(compute_edge_indicator(0.0, 0.0, 800.0, 600.0, 28.0), None);
+        assert_eq!(compute_edge_indicator(800.0, 600.0, 800.0, 600.0, 28.0), None);
+    }
+
+    #[test]
+    fn edge_indicator_pins_to_expected_edges() {
+        let right = compute_edge_indicator(1200.0, 300.0, 800.0, 600.0, 28.0).unwrap();
+        assert!((right.x - 772.0).abs() < 1e-6);
+        assert!((right.y - 300.0).abs() < 1e-6);
+        assert!(right.angle.abs() < 1e-6);
+
+        let left = compute_edge_indicator(-500.0, 300.0, 800.0, 600.0, 28.0).unwrap();
+        assert!((left.x - 28.0).abs() < 1e-6);
+        assert!((left.y - 300.0).abs() < 1e-6);
+        assert!((left.angle.abs() - std::f64::consts::PI).abs() < 1e-6);
+
+        let top = compute_edge_indicator(400.0, -400.0, 800.0, 600.0, 28.0).unwrap();
+        assert!((top.x - 400.0).abs() < 1e-6);
+        assert!((top.y - 28.0).abs() < 1e-6);
+        assert!((top.angle + std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn truncate_label_handles_cyrillic_safely() {
+        assert_eq!(truncate_label("Аня", 14), "Аня");
+        assert_eq!(truncate_label("ОченьДлинноеИмяУчастника", 10), "ОченьДлин…");
+    }
 }

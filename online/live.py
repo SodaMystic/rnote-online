@@ -1,5 +1,6 @@
 """Bounded, transient room feed. This state is never serialized with a document."""
 import re
+import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
 from uuid import UUID
@@ -8,9 +9,54 @@ from aiohttp import web
 
 MAX_BODY = 32 * 1024
 MAX_HISTORY_BYTES = 256 * 1024
+MAX_NICKNAME_LEN = 32
 PEER_TTL = 10
 HISTORY_TTL = 2
 COLORS = ('#3579dc', '#dc4765', '#269964', '#ac52c4', '#c47416', '#078b96')
+
+
+def sanitize_nickname(raw) -> str | None:
+    """Normalize an optional user nickname or return None to fall back to Guest #N."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError('Invalid nickname')
+    cleaned = ''.join(' ' if unicodedata.category(ch).startswith('C') else ch for ch in raw)
+    cleaned = ' '.join(cleaned.split())
+    if not cleaned:
+        return None
+    return cleaned[:MAX_NICKNAME_LEN].rstrip() or None
+
+
+def sanitize_color(raw) -> str | None:
+    """Validate an optional #RRGGBB hex color or return None to auto-assign."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError('Invalid color')
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    if not re.fullmatch(r'#[0-9a-f]{6}', cleaned):
+        raise ValueError('Invalid color')
+    return cleaned
+
+
+def allocate_guest_slot(used_slots: set[int]) -> int:
+    slot = 1
+    while slot in used_slots:
+        slot += 1
+    return slot
+
+
+def allocate_color(used_colors: set[str], preferred_slot: int) -> str:
+    preferred = COLORS[(preferred_slot - 1) % len(COLORS)]
+    if preferred not in used_colors:
+        return preferred
+    for color in COLORS:
+        if color not in used_colors:
+            return color
+    return preferred
 
 
 def number(value, low=-1e9, high=1e9):
@@ -55,6 +101,7 @@ class Peer:
     seen: float
     seq: int = 0
     last_request: bytes = b''
+    guest_num: int | None = None
 
 
 @dataclass
@@ -64,7 +111,6 @@ class LiveRoom:
     history: deque = field(default_factory=deque)
     history_bytes: int = 0
     cursor: int = 0
-    guest_count: int = 0
 
     def prune(self, now):
         for client in [cid for cid, peer in self.peers.items() if now - peer.seen >= PEER_TTL]:
@@ -104,10 +150,23 @@ class LiveRoom:
                 raise web.HTTPConflict(text='Stale live sequence')
             if len(self.peers) >= peer_limit:
                 raise web.HTTPServiceUnavailable(text='Participant limit reached')
-            guest = self.guest_count
-            self.guest_count += 1
-            badge = {'client': client, 'name': f'Гость #{guest + 1}', 'color': COLORS[guest % len(COLORS)]}
-            peer = self.peers[client] = Peer(badge, now)
+            try:
+                nickname = sanitize_nickname(data.get('name'))
+                custom_color = sanitize_color(data.get('color'))
+            except ValueError as err:
+                raise web.HTTPBadRequest(text=str(err))
+            used_guests = {p.guest_num for p in self.peers.values() if p.guest_num is not None}
+            used_colors = {p.badge['color'] for p in self.peers.values()}
+            if nickname is None:
+                guest_num = allocate_guest_slot(used_guests)
+                name = f'Гость #{guest_num}'
+                color = custom_color or allocate_color(used_colors, guest_num)
+            else:
+                guest_num = None
+                name = nickname
+                color = custom_color or allocate_color(used_colors, len(self.peers) + 1)
+            badge = {'client': client, 'name': name, 'color': color}
+            peer = self.peers[client] = Peer(badge, now, guest_num=guest_num)
             self.departed.pop(client, None)
         if peer is not None:
             if seq < peer.seq or (seq == peer.seq and peer.last_request != digest):

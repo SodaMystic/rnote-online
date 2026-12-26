@@ -476,6 +476,193 @@ mod tests {
         assert!(state.capture(&engine)?.contains_key("good-shape"));
         Ok(())
     }
+
+    fn make_bitmap(width: u32, height: u32, fill: u8, tx: f64, ty: f64) -> Stroke {
+        use crate::Image;
+        use crate::image::ImageMemoryFormat;
+        use crate::strokes::BitmapImage;
+        use p2d::glamx::DAffine2;
+        use p2d::math::Vector2;
+        use p2d::shape::Cuboid;
+        use rnote_compose::shapes::Rectangle;
+
+        let rect = Rectangle {
+            cuboid: Cuboid::new(Vector2::new(width as f64 * 0.5, height as f64 * 0.5)),
+            affine: DAffine2::from_translation(Vector2::new(tx, ty)),
+        };
+        let len = (width as usize) * (height as usize) * 4;
+        Stroke::BitmapImage(BitmapImage {
+            image: Image {
+                data: glib::Bytes::from_owned(vec![fill; len]),
+                rectangle: Rectangle {
+                    cuboid: Cuboid::new(Vector2::new(width as f64 * 0.5, height as f64 * 0.5)),
+                    affine: DAffine2::IDENTITY,
+                },
+                pixel_width: width,
+                pixel_height: height,
+                memory_format: ImageMemoryFormat::R8g8b8a8Premultiplied,
+            },
+            rectangle: rect,
+        })
+    }
+
+    #[test]
+    fn bitmap_digest_tracks_edits_avoids_resends_and_preserves_echo_identity() -> anyhow::Result<()> {
+        use rnote_compose::Transformable;
+
+        let mut engine = Engine::default();
+        let key = engine
+            .store
+            .insert_stroke(make_bitmap(4, 3, 0x7f, 10.123456, -20.987654), None);
+        let mut state = CollaborationState::default();
+
+        // Initial change emits the bitmap upsert without retaining its base64 JSON.
+        let initial = state.changes(&engine)?;
+        assert_eq!(initial.upserts.len(), 1);
+        let id = state.stroke_id(key).to_owned();
+        assert!(matches!(
+            state.baseline.get(&id),
+            Some(StrokeDigest::Bitmap(_))
+        ));
+        assert!(matches!(
+            state.cache.get(&key).map(|c| &c.digest),
+            Some(StrokeDigest::Bitmap(_))
+        ));
+
+        // Identical re-read, selection toggle, and chrono bump must NOT trigger a resend.
+        assert!(state.changes(&engine)?.is_empty());
+        engine.store.set_selected(key, true);
+        engine.store.set_selected(key, false);
+        engine.store.update_chrono_to_last(key);
+        assert!(state.changes(&engine)?.is_empty());
+
+        // Own echo (with dp3-rounded coordinates) must NOT replace the live Arc<Stroke>.
+        let before_arc = engine.store.get_stroke_arc(key).unwrap();
+        let _ = state.apply(&mut engine, initial)?;
+        assert!(Arc::ptr_eq(
+            &before_arc,
+            &engine.store.get_stroke_arc(key).unwrap()
+        ));
+        assert!(state.changes(&engine)?.is_empty());
+
+        // Moving the bitmap triggers an upsert.
+        if let Some(Stroke::BitmapImage(bi)) = engine.store.get_stroke_mut(key) {
+            bi.translate(p2d::math::Vector2::new(50.0, 25.0));
+        }
+        let moved = state.changes(&engine)?;
+        assert_eq!(moved.upserts.len(), 1);
+        assert!(state.changes(&engine)?.is_empty());
+
+        // Modifying a single pixel triggers an upsert.
+        if let Some(Stroke::BitmapImage(bi)) = engine.store.get_stroke_mut(key) {
+            let mut raw = bi.image.data.to_vec();
+            raw[0] ^= 0xff;
+            bi.image.data = glib::Bytes::from_owned(raw);
+        }
+        let pixel_edited = state.changes(&engine)?;
+        assert_eq!(pixel_edited.upserts.len(), 1);
+        assert!(state.changes(&engine)?.is_empty());
+
+        // export_strokes_by_ids returns live strokes and omits unknown/trashed IDs.
+        let exported =
+            state.export_strokes_by_ids(&engine, &[id.clone(), "missing-id".to_string()])?;
+        assert_eq!(exported.len(), 1);
+        assert!(exported.contains_key(&id));
+        engine.store.set_trashed(key, true);
+        assert!(state.export_strokes_by_ids(&engine, &[id])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn merge_resync_preserves_unsent_bitmap_edits_and_remote_changes() -> anyhow::Result<()> {
+        use rnote_compose::Transformable;
+
+        let mut engine = Engine::default();
+        let k_base = engine
+            .store
+            .insert_stroke(make_bitmap(2, 2, 0x11, 0.0, 0.0), None);
+        let mut state = CollaborationState::default();
+        let base_snapshot = state.seed(&engine)?;
+        let base_id = state.stroke_id(k_base).to_owned();
+
+        // Local unsent edit moving the existing bitmap + a new in-flight bitmap.
+        if let Some(Stroke::BitmapImage(bi)) = engine.store.get_stroke_mut(k_base) {
+            bi.translate(p2d::math::Vector2::new(15.25, -7.5));
+        }
+        let in_flight = state.changes(&engine)?;
+        assert_eq!(in_flight.upserts.len(), 1);
+
+        // Additional local edit on a second bitmap while the 409 request is in flight.
+        let k_local = engine
+            .store
+            .insert_stroke(make_bitmap(2, 2, 0x22, 40.0, 50.0), None);
+        let local_id = state.stroke_id(k_local).to_owned();
+
+        // Remote server snapshot has the original base bitmap plus a new remote bitmap.
+        let mut remote_engine = Engine::default();
+        let _r = remote_engine
+            .store
+            .insert_stroke(make_bitmap(2, 2, 0x33, 80.0, 90.0), None);
+        let mut remote_state = CollaborationState::default();
+        let mut server_snapshot = base_snapshot;
+        server_snapshot.extend(remote_state.seed(&remote_engine)?);
+
+        let (flags, skipped) = state.merge_resync(
+            &mut engine,
+            server_snapshot,
+            &in_flight.upserts,
+            &in_flight.deletes,
+            false,
+        )?;
+        assert_eq!(skipped, 0);
+        assert!(flags.store_modified);
+        assert_eq!(engine.store.stroke_keys_unordered().len(), 3);
+
+        // Follow-up changes() must re-send both the moved base bitmap and the new local bitmap,
+        // and must NOT echo the untouched remote bitmap.
+        let follow_up = state.changes(&engine)?;
+        assert_eq!(follow_up.upserts.len(), 2);
+        assert!(follow_up.upserts.contains_key(&base_id));
+        assert!(follow_up.upserts.contains_key(&local_id));
+        assert!(follow_up.deletes.is_empty());
+
+        // Verify the moved bitmap kept its translated transform.
+        let merged_base_key = state.ids[&base_id];
+        let Some(Stroke::BitmapImage(merged_base)) = engine.store.get_stroke_ref(merged_base_key)
+        else {
+            panic!("expected BitmapImage");
+        };
+        assert!((merged_base.rectangle.affine.z_axis[0] - 15.25).abs() < 1e-3);
+        assert!((merged_base.rectangle.affine.z_axis[1] - -7.5).abs() < 1e-3);
+        Ok(())
+    }
+
+    #[test]
+    fn bitmap_chrono_t_u32_max_is_sanitized_without_resend() -> anyhow::Result<()> {
+        let mut engine = Engine::default();
+        let mut state = CollaborationState::default();
+        let remote = serde_json::to_value(SharedStrokeRef {
+            stroke: &make_bitmap(2, 2, 0xaa, 3.0, 4.0),
+            layer: StrokeLayer::Image,
+            chrono_t: Some(u32::MAX),
+        })?;
+        let (flags, skipped) = state.apply_resilient(
+            &mut engine,
+            StrokeChanges {
+                upserts: BTreeMap::from([("bm-max".to_string(), remote)]),
+                deletes: vec![],
+            },
+            false,
+        )?;
+        assert_eq!(skipped, 0);
+        assert!(flags.store_modified);
+        assert!(state.changes(&engine)?.is_empty());
+        assert!(matches!(
+            state.baseline.get("bm-max"),
+            Some(StrokeDigest::Bitmap(_))
+        ));
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,6 +681,13 @@ struct SharedStrokeRef<'a> {
     chrono_t: Option<u32>,
 }
 
+/// Serializes only `(stroke, layer)` so `chrono_t` sanitization never forces a re-encode.
+#[derive(Serialize)]
+struct SharedStrokeNoChronoRef<'a> {
+    stroke: &'a Stroke,
+    layer: StrokeLayer,
+}
+
 fn hash_json_str(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -501,10 +695,114 @@ fn hash_json_str(s: &str) -> u64 {
     hasher.finish()
 }
 
+fn hash_bytes_dual(bytes: &[u8]) -> (u64, u64) {
+    use std::hash::Hasher;
+    // Hash 1: std DefaultHasher (SipHash-1-3)
+    let mut sip = std::collections::hash_map::DefaultHasher::new();
+    sip.write(bytes);
+    let h1 = sip.finish();
+
+    // Hash 2: independent 64-bit FNV-1a over 8-byte chunks plus tail and length.
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut h2 = FNV_OFFSET;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        h2 ^= u64::from_le_bytes(*chunk);
+        h2 = h2.wrapping_mul(FNV_PRIME);
+    }
+    for &b in remainder {
+        h2 ^= b as u64;
+        h2 = h2.wrapping_mul(FNV_PRIME);
+    }
+    h2 ^= bytes.len() as u64;
+    h2 = h2.wrapping_mul(FNV_PRIME);
+
+    (h1, h2)
+}
+
+fn memory_format_tag(fmt: crate::image::ImageMemoryFormat) -> u8 {
+    match fmt {
+        crate::image::ImageMemoryFormat::R8g8b8a8Premultiplied => 0,
+        crate::image::ImageMemoryFormat::B8g8r8a8Premultiplied => 1,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RectBits {
+    half_extents: [u64; 2],
+    affine: [u64; 6],
+}
+
+impl RectBits {
+    /// Round to 3 decimal places (matching `rnote_compose::serialize::*_dp3`)
+    /// and normalize `-0.0` to `+0.0` so round-tripped echoes compare equal.
+    fn dp3_bits(v: f64) -> u64 {
+        const SCALE: f64 = 1000.0;
+        let rounded = (v * SCALE).round() / SCALE;
+        let normalized = if rounded == 0.0 { 0.0 } else { rounded };
+        normalized.to_bits()
+    }
+
+    fn from_rect(rect: &rnote_compose::shapes::Rectangle) -> Self {
+        Self {
+            half_extents: [
+                Self::dp3_bits(rect.cuboid.half_extents[0]),
+                Self::dp3_bits(rect.cuboid.half_extents[1]),
+            ],
+            affine: [
+                Self::dp3_bits(rect.affine.x_axis[0]),
+                Self::dp3_bits(rect.affine.x_axis[1]),
+                Self::dp3_bits(rect.affine.y_axis[0]),
+                Self::dp3_bits(rect.affine.y_axis[1]),
+                Self::dp3_bits(rect.affine.z_axis[0]),
+                Self::dp3_bits(rect.affine.z_axis[1]),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BitmapDigest {
+    pixel_width: u32,
+    pixel_height: u32,
+    memory_format: u8,
+    data_len: usize,
+    data_hash_a: u64,
+    data_hash_b: u64,
+    image_rect: RectBits,
+    stroke_rect: RectBits,
+    layer: StrokeLayer,
+    chrono_t: Option<u32>,
+}
+
+impl BitmapDigest {
+    fn from_bitmap(
+        bi: &crate::strokes::BitmapImage,
+        layer: StrokeLayer,
+        chrono_t: Option<u32>,
+    ) -> Self {
+        let data = bi.image.data.as_ref();
+        let (data_hash_a, data_hash_b) = hash_bytes_dual(data);
+        Self {
+            pixel_width: bi.image.pixel_width,
+            pixel_height: bi.image.pixel_height,
+            memory_format: memory_format_tag(bi.image.memory_format),
+            data_len: data.len(),
+            data_hash_a,
+            data_hash_b,
+            image_rect: RectBits::from_rect(&bi.image.rectangle),
+            stroke_rect: RectBits::from_rect(&bi.rectangle),
+            layer,
+            chrono_t,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct EncodedJson {
     hash: u64,
-    json: Arc<str>,
+    json: Arc<String>,
 }
 
 impl EncodedJson {
@@ -512,17 +810,60 @@ impl EncodedJson {
         let hash = hash_json_str(&json);
         Self {
             hash,
-            json: Arc::from(json),
+            json: Arc::new(json),
         }
     }
 
     fn eq_encoded(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.json, &other.json)
-            || (self.hash == other.hash && self.json.as_ref() == other.json.as_ref())
+            || (self.hash == other.hash && self.json.as_str() == other.json.as_str())
     }
 
-    fn to_value(&self) -> anyhow::Result<serde_json::Value> {
-        Ok(serde_json::from_str(&self.json)?)
+    fn to_value(&self, chrono_t: Option<u32>) -> anyhow::Result<serde_json::Value> {
+        let mut value: serde_json::Value = serde_json::from_str(&self.json)?;
+        if let Some(t) = chrono_t
+            && let Some(map) = value.as_object_mut()
+        {
+            map.insert("chrono_t".to_owned(), serde_json::Value::from(t));
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum StrokeDigest {
+    /// Non-image stroke: JSON omits `chrono_t` so sanitizing `chrono_t` never re-encodes.
+    Json {
+        encoded: EncodedJson,
+        chrono_t: Option<u32>,
+    },
+    /// Bitmap image stroke: compact fingerprint avoiding retained base64 JSON strings.
+    Bitmap(BitmapDigest),
+}
+
+impl StrokeDigest {
+    fn eq_digest(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Json {
+                    encoded: a,
+                    chrono_t: ta,
+                },
+                Self::Json {
+                    encoded: b,
+                    chrono_t: tb,
+                },
+            ) => ta == tb && a.eq_encoded(b),
+            (Self::Bitmap(a), Self::Bitmap(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn set_chrono_t(&mut self, new_chrono_t: Option<u32>) {
+        match self {
+            Self::Json { chrono_t, .. } => *chrono_t = new_chrono_t,
+            Self::Bitmap(d) => d.chrono_t = new_chrono_t,
+        }
     }
 }
 
@@ -533,7 +874,18 @@ struct CachedStroke {
     stroke: Arc<Stroke>,
     layer: StrokeLayer,
     chrono_t: Option<u32>,
-    encoded: EncodedJson,
+    digest: StrokeDigest,
+}
+
+impl CachedStroke {
+    fn to_value(&self) -> anyhow::Result<serde_json::Value> {
+        match &self.digest {
+            StrokeDigest::Json { encoded, chrono_t } => encoded.to_value(*chrono_t),
+            StrokeDigest::Bitmap(_) => {
+                CollaborationState::stroke_to_value(&self.stroke, self.layer, self.chrono_t)
+            }
+        }
+    }
 }
 
 /// A session-scoped mapping, deliberately not persisted in .rnote files.
@@ -542,7 +894,7 @@ pub struct CollaborationState {
     keys: HashMap<StrokeKey, String>,
     ids: HashMap<String, StrokeKey>,
     cache: HashMap<StrokeKey, CachedStroke>,
-    baseline: BTreeMap<String, EncodedJson>,
+    baseline: BTreeMap<String, StrokeDigest>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -628,17 +980,62 @@ impl CollaborationState {
             .unwrap_or_else(|| stroke.extract_default_layer())
     }
 
-    fn encode_stroke(
+    fn stroke_to_value(
         stroke: &Stroke,
         layer: StrokeLayer,
         chrono_t: Option<u32>,
-    ) -> anyhow::Result<EncodedJson> {
-        let json = serde_json::to_string(&SharedStrokeRef {
+    ) -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::to_value(SharedStrokeRef {
             stroke,
             layer,
             chrono_t,
-        })?;
-        Ok(EncodedJson::from_string(json))
+        })?)
+    }
+
+    fn digest_stroke(
+        stroke: &Stroke,
+        layer: StrokeLayer,
+        chrono_t: Option<u32>,
+    ) -> anyhow::Result<StrokeDigest> {
+        if let Stroke::BitmapImage(bi) = stroke {
+            return Ok(StrokeDigest::Bitmap(BitmapDigest::from_bitmap(
+                bi, layer, chrono_t,
+            )));
+        }
+        let json = serde_json::to_string(&SharedStrokeNoChronoRef { stroke, layer })?;
+        Ok(StrokeDigest::Json {
+            encoded: EncodedJson::from_string(json),
+            chrono_t,
+        })
+    }
+
+    /// Serialize the requested live (non-trashed) strokes by durable collaboration ID.
+    /// IDs that are unknown, deleted, trashed, or represent the active unfinished brush are omitted.
+    pub fn export_strokes_by_ids(
+        &self,
+        engine: &Engine,
+        ids: &[String],
+    ) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
+        let unfinished = engine.active_brush().map(|(key, _)| key);
+        let mut out = BTreeMap::new();
+        for id in ids {
+            let Some(&key) = self.ids.get(id) else {
+                continue;
+            };
+            if Some(key) == unfinished || engine.store.trashed(key) == Some(true) {
+                continue;
+            }
+            let Some(stroke_arc) = engine.store.get_stroke_arc(key) else {
+                continue;
+            };
+            let layer = Self::stroke_layer(engine, key, &stroke_arc);
+            let chrono_t = engine.store.chrono_t(key);
+            out.insert(
+                id.clone(),
+                Self::stroke_to_value(&stroke_arc, layer, chrono_t)?,
+            );
+        }
+        Ok(out)
     }
 
     fn refresh_cache(&mut self, engine: &Engine) -> anyhow::Result<Vec<StrokeKey>> {
@@ -665,14 +1062,14 @@ impl CollaborationState {
                 .get(&key)
                 .is_some_and(|c| Arc::ptr_eq(&c.stroke, &stroke_arc) && c.layer == layer);
             if !cache_hit {
-                let encoded = Self::encode_stroke(&stroke_arc, layer, chrono_t)?;
+                let digest = Self::digest_stroke(&stroke_arc, layer, chrono_t)?;
                 self.cache.insert(
                     key,
                     CachedStroke {
                         stroke: stroke_arc,
                         layer,
                         chrono_t,
-                        encoded,
+                        digest,
                     },
                 );
             }
@@ -693,9 +1090,9 @@ impl CollaborationState {
         Ok(active)
     }
 
-    fn encoded_eq(a: Option<&EncodedJson>, b: Option<&EncodedJson>) -> bool {
+    fn digest_eq(a: Option<&StrokeDigest>, b: Option<&StrokeDigest>) -> bool {
         match (a, b) {
-            (Some(a), Some(b)) => a.eq_encoded(b),
+            (Some(a), Some(b)) => a.eq_digest(b),
             (None, None) => true,
             _ => false,
         }
@@ -709,7 +1106,7 @@ impl CollaborationState {
         let mut strokes = BTreeMap::new();
         for key in active {
             let id = self.keys[&key].clone();
-            strokes.insert(id, self.cache[&key].encoded.to_value()?);
+            strokes.insert(id, self.cache[&key].to_value()?);
         }
         Ok(strokes)
     }
@@ -721,14 +1118,14 @@ impl CollaborationState {
 
         for key in active {
             let id = &self.keys[&key];
-            let current = &self.cache[&key].encoded;
+            let cached = &self.cache[&key];
             let unchanged = self
                 .baseline
                 .get(id)
-                .is_some_and(|base| base.eq_encoded(current));
+                .is_some_and(|base| base.eq_digest(&cached.digest));
             if !unchanged {
-                upserts.insert(id.clone(), current.to_value()?);
-                self.baseline.insert(id.clone(), current.clone());
+                upserts.insert(id.clone(), cached.to_value()?);
+                self.baseline.insert(id.clone(), cached.digest.clone());
             }
         }
 
@@ -751,9 +1148,9 @@ impl CollaborationState {
         let mut result = BTreeMap::new();
         for key in active {
             let id = self.keys[&key].clone();
-            let encoded = self.cache[&key].encoded.clone();
-            result.insert(id.clone(), encoded.to_value()?);
-            self.baseline.insert(id, encoded);
+            let cached = &self.cache[&key];
+            result.insert(id.clone(), cached.to_value()?);
+            self.baseline.insert(id, cached.digest.clone());
         }
         Ok(result)
     }
@@ -867,7 +1264,7 @@ impl CollaborationState {
             let unchanged = self
                 .baseline
                 .get(id)
-                .is_some_and(|base| base.eq_encoded(&cached.encoded));
+                .is_some_and(|base| base.eq_digest(&cached.digest));
             if !unchanged {
                 pending_upserts.insert(
                     id.clone(),
@@ -944,14 +1341,14 @@ impl CollaborationState {
         }
 
         for (id, mut shared) in pending_upserts {
-            let incoming_encoded =
-                Self::encode_stroke(&shared.stroke, shared.layer, shared.chrono_t)?;
+            let mut incoming_digest =
+                Self::digest_stroke(&shared.stroke, shared.layer, shared.chrono_t)?;
             let existing_key = self.ids.get(&id).copied();
             if let Some(key) = existing_key
                 && self
                     .cache
                     .get(&key)
-                    .is_some_and(|c| c.encoded.eq_encoded(&incoming_encoded))
+                    .is_some_and(|c| c.digest.eq_digest(&incoming_digest))
             {
                 continue;
             }
@@ -985,18 +1382,14 @@ impl CollaborationState {
 
             let stroke_arc = engine.store.get_stroke_arc(key).unwrap();
             let actual_chrono_t = engine.store.chrono_t(key);
-            let encoded = if shared.chrono_t == actual_chrono_t {
-                incoming_encoded
-            } else {
-                Self::encode_stroke(&stroke_arc, shared.layer, actual_chrono_t)?
-            };
+            incoming_digest.set_chrono_t(actual_chrono_t);
             self.cache.insert(
                 key,
                 CachedStroke {
                     stroke: stroke_arc,
                     layer: shared.layer,
                     chrono_t: actual_chrono_t,
-                    encoded,
+                    digest: incoming_digest,
                 },
             );
             local_keys_to_render.push(key);
@@ -1109,10 +1502,10 @@ impl CollaborationState {
             let existing_key = self.ids.get(&id).copied();
             let current = existing_key
                 .and_then(|k| self.cache.get(&k))
-                .map(|c| &c.encoded);
+                .map(|c| &c.digest);
             // Keep edits made locally while the network request was in flight;
             // the next exchange sends them as a new, later operation.
-            if Self::encoded_eq(current, self.baseline.get(&id)) {
+            if Self::digest_eq(current, self.baseline.get(&id)) {
                 if let Some(key) = existing_key {
                     engine.store.remove_stroke(key);
                     self.keys.remove(&key);
@@ -1126,19 +1519,19 @@ impl CollaborationState {
         }
 
         for (id, mut shared) in decoded {
-            let incoming_encoded =
-                Self::encode_stroke(&shared.stroke, shared.layer, shared.chrono_t)?;
+            let mut incoming_digest =
+                Self::digest_stroke(&shared.stroke, shared.layer, shared.chrono_t)?;
             let existing_key = self.ids.get(&id).copied();
             let current = existing_key
                 .and_then(|k| self.cache.get(&k))
-                .map(|c| &c.encoded);
+                .map(|c| &c.digest);
 
-            if current.is_some_and(|c| c.eq_encoded(&incoming_encoded)) {
+            if current.is_some_and(|c| c.eq_digest(&incoming_digest)) {
                 self.baseline.insert(id, current.unwrap().clone());
                 continue;
             }
-            if !Self::encoded_eq(current, self.baseline.get(&id)) {
-                self.baseline.insert(id, incoming_encoded);
+            if !Self::digest_eq(current, self.baseline.get(&id)) {
+                self.baseline.insert(id, incoming_digest);
                 continue;
             }
 
@@ -1174,21 +1567,17 @@ impl CollaborationState {
 
             let stroke_arc = engine.store.get_stroke_arc(key).unwrap();
             let actual_chrono_t = engine.store.chrono_t(key);
-            let encoded = if shared.chrono_t == actual_chrono_t {
-                incoming_encoded
-            } else {
-                Self::encode_stroke(&stroke_arc, shared.layer, actual_chrono_t)?
-            };
+            incoming_digest.set_chrono_t(actual_chrono_t);
             self.cache.insert(
                 key,
                 CachedStroke {
                     stroke: stroke_arc,
                     layer: shared.layer,
                     chrono_t: actual_chrono_t,
-                    encoded: encoded.clone(),
+                    digest: incoming_digest.clone(),
                 },
             );
-            self.baseline.insert(id, encoded);
+            self.baseline.insert(id, incoming_digest);
             keys_to_render.push(key);
             changed = true;
         }

@@ -291,3 +291,30 @@ class LiveRoomTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(raw_arg[:2], b'\x1f\x8b')
             self.assertEqual(limit_arg, server.LIVE_MAX_BODY)
         await self.live(self.alice, 1, 0)
+
+    async def test_nicknames_and_guest_slot_reuse(self):
+        first = await self.live(self.alice, 1, 0)
+        self.assertEqual(self.roster(first)[self.alice]['name'], 'Гость #1')
+        await self.live(self.alice, 2, first['cursor'], [{'kind': 'leave'}])
+
+        rejoined_id = str(uuid4())
+        rejoined = await self.live(rejoined_id, 1, 0)
+        self.assertEqual(self.roster(rejoined)[rejoined_id]['name'], 'Гость #1')
+
+        async with self.http.post(self.room + '/live', json={
+            'client': self.bob, 'seq': 1, 'since': 0, 'name': '  Боб\n  ', 'color': '#11AA55', 'events': [],
+        }) as response:
+            self.assertEqual(response.status, 200)
+            body = await response.json()
+            self.assertEqual(self.roster(body)[self.bob]['name'], 'Боб')
+            self.assertEqual(self.roster(body)[self.bob]['color'], '#11aa55')
+
+        async with self.http.post(self.room + '/live', json={
+            'client': str(uuid4()), 'seq': 1, 'since': 0, 'color': 'not-a-hex', 'events': [],
+        }) as response:
+            self.assertEqual(response.status, 400)
+
+        async with self.http.post(self.room + '/live', json={
+            'client': str(uuid4()), 'seq': 1, 'since': 0, 'name': 123, 'events': [],
+        }) as response:
+            self.assertEqual(response.status, 400)

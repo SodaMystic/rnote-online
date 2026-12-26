@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from uuid import UUID
 
 from aiohttp import WSCloseCode, WSMsgType, web
-from live import COLORS
+from live import allocate_color, allocate_guest_slot, sanitize_color, sanitize_nickname
 
 LIVE_FRAME_MAX_BYTES = 32 * 1024
 HELLO_TIMEOUT_SECS = 5.0
@@ -82,6 +82,7 @@ class WsPeer:
     color: str
     ws: web.WebSocketResponse
     tool: int = 0
+    guest_num: int | None = None
     cursor: tuple[int, float, float] | None = None
     active_strokes: dict[str, ActiveStroke] = field(default_factory=dict)
     activity: tuple[int, tuple[float, float, float, float] | None] | None = None
@@ -386,7 +387,6 @@ class WsRoom:
     peers_by_id: dict[int, WsPeer] = field(default_factory=dict)
     peers_by_client: dict[str, WsPeer] = field(default_factory=dict)
     next_peer_id: int = 1
-    guest_count: int = 0
     _tasks: set[asyncio.Task] = field(default_factory=set)
 
     def spawn(self, coro) -> asyncio.Task:
@@ -415,19 +415,34 @@ class WsRoom:
                 return pid
         raise RuntimeError("No peer_id available")
 
-    def add_peer(self, client: str, ws: web.WebSocketResponse) -> tuple[WsPeer, WsPeer | None]:
+    def add_peer(
+        self,
+        client: str,
+        ws: web.WebSocketResponse,
+        nickname: str | None = None,
+        custom_color: str | None = None,
+    ) -> tuple[WsPeer, WsPeer | None]:
         replaced = self.peers_by_client.pop(client, None)
         if replaced is not None:
             self.peers_by_id.pop(replaced.peer_id, None)
         peer_id = self.allocate_peer_id()
-        self.guest_count += 1
-        guest_num = self.guest_count
+        used_guests = {p.guest_num for p in self.peers_by_id.values() if p.guest_num is not None}
+        used_colors = {p.color for p in self.peers_by_id.values()}
+        if nickname is None:
+            guest_num = allocate_guest_slot(used_guests)
+            name = f"Гость #{guest_num}"
+            color = custom_color or allocate_color(used_colors, guest_num)
+        else:
+            guest_num = None
+            name = nickname
+            color = custom_color or allocate_color(used_colors, len(self.peers_by_id) + 1)
         peer = WsPeer(
             peer_id=peer_id,
             client=client,
-            name=f"Гость #{guest_num}",
-            color=COLORS[(guest_num - 1) % len(COLORS)],
+            name=name,
+            color=color,
             ws=ws,
+            guest_num=guest_num,
         )
         self.peers_by_id[peer_id] = peer
         self.peers_by_client[client] = peer
@@ -662,6 +677,13 @@ def make_ws_handler(server_mod):
 
         client = hello.get("client")
         since = hello.get("since")
+        try:
+            nickname = sanitize_nickname(hello.get("name"))
+            custom_color = sanitize_color(hello.get("color"))
+        except ValueError as err:
+            await _send_error(ws, seq=None, status=400, message=str(err))
+            await ws.close(code=WSCloseCode.POLICY_VIOLATION, message=b"Invalid hello")
+            return ws
         if not _is_canonical_uuid(client) or type(since) is not int or since < 0:
             await _send_error(ws, seq=None, status=400, message="Invalid hello parameters")
             await ws.close(code=WSCloseCode.POLICY_VIOLATION, message=b"Invalid hello")
@@ -692,7 +714,7 @@ def make_ws_handler(server_mod):
         room.updated_at = time.time()
 
         # 3. Register peer and snapshot initial durable catchup + active peers' replay frames.
-        peer, replaced = room.ws.add_peer(client, ws)
+        peer, replaced = room.ws.add_peer(client, ws, nickname=nickname, custom_color=custom_color)
         if replaced is not None:
             room.ws.spawn(
                 replaced.close(code=WSCloseCode.OK, message=b"Replaced")

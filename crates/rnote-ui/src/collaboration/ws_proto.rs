@@ -34,6 +34,40 @@ pub(crate) const FLAG_HIGHLIGHTER: u8 = 0x01;
 
 const MAX_POINTS_PER_FRAME: usize = 4096;
 const MAX_DELTA_BATCH: usize = 256;
+pub(crate) const MAX_NICKNAME_LEN: usize = 32;
+
+/// Normalize an optional user nickname or return `None` to fall back to `Гость #N`.
+pub(crate) fn sanitize_nickname(raw: &str) -> Option<String> {
+    let replaced: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let truncated: String = collapsed.chars().take(MAX_NICKNAME_LEN).collect();
+    let trimmed = truncated.trim_end();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Validate an optional `#RRGGBB` cursor color string into lowercase `#rrggbb`.
+pub(crate) fn sanitize_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 7
+        && bytes[0] == b'#'
+        && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -189,6 +223,10 @@ struct HelloMessage<'a> {
     msg_type: &'static str,
     client: &'a str,
     since: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -213,11 +251,18 @@ pub(crate) fn room_http_to_ws_url(room_url: &str) -> Result<String> {
     }
 }
 
-pub(crate) fn encode_hello(client: &str, since: u64) -> Result<String> {
+pub(crate) fn encode_hello(
+    client: &str,
+    since: u64,
+    name: Option<&str>,
+    color: Option<&str>,
+) -> Result<String> {
     serde_json::to_string(&HelloMessage {
         msg_type: "hello",
         client,
         since,
+        name,
+        color,
     })
     .context("failed to serialize WS hello")
 }

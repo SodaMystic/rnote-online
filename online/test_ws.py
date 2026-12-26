@@ -173,6 +173,46 @@ class WsTransportTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await ws_a.close()
 
+    async def test_nicknames_and_guest_slot_reuse(self):
+        # First guest leaves -> next guest reuses #1 instead of jumping to #2/#3/#4.
+        ws_a, _, welcome_a = await self.connect_peer()
+        self.assertEqual(welcome_a["peers"][0]["name"], "Гость #1")
+        await ws_a.close()
+        await asyncio.sleep(0.05)
+
+        ws_a2, _, welcome_a2 = await self.connect_peer()
+        self.assertEqual(welcome_a2["peers"][0]["name"], "Гость #1")
+
+        # Named peer keeps sanitized nickname and does not consume a guest number.
+        cid_named = str(uuid4())
+        ws_named = await self.client.ws_connect(self.ws_url)
+        await ws_named.send_json(
+            {"type": "hello", "client": cid_named, "since": 0, "name": "  Аня\n\t✨  ", "color": "#FF00AA"}
+        )
+        welcome_named = await self.recv_json(ws_named)
+        named_badge = next(p for p in welcome_named["peers"] if p["client"] == cid_named)
+        self.assertEqual(named_badge["name"], "Аня ✨")
+        self.assertEqual(named_badge["color"], "#ff00aa")
+
+        # Invalid color is rejected cleanly with 400.
+        ws_bad_color = await self.client.ws_connect(self.ws_url)
+        await ws_bad_color.send_json(
+            {"type": "hello", "client": str(uuid4()), "since": 0, "color": "red\"><script>"}
+        )
+        err_msg = await self.recv_json(ws_bad_color)
+        self.assertEqual(err_msg["type"], "error")
+        self.assertEqual(err_msg["status"], 400)
+        await ws_bad_color.close()
+
+        # Next guest gets #2 (not #3).
+        ws_g2, _, welcome_g2 = await self.connect_peer()
+        g2_badge = next(p for p in welcome_g2["peers"] if p["name"].startswith("Гость #") and p["name"] != "Гость #1")
+        self.assertEqual(g2_badge["name"], "Гость #2")
+
+        await ws_g2.close()
+        await ws_named.close()
+        await ws_a2.close()
+
     async def test_invalid_hello_and_max_peers_limit(self):
         bad_hellos = [
             "not-json",
