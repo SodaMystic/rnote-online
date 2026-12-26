@@ -248,3 +248,46 @@ class LiveRoomTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tail['events'], [dict(e, client=self.alice) for e in (append, end)])
         async with self.http.get(self.room) as response:
             self.assertEqual(await response.json(), dict(initial, strokes=final_strokes, revision=1))
+
+    async def test_non_finite_json_rejected_without_mutating_live_state(self):
+        import live
+
+        for bad in (float('nan'), float('inf'), float('-inf')):
+            self.assertFalse(live.number(bad))
+
+        await self.live(self.bob, 1, 0)
+        headers = {'Content-Type': 'application/json'}
+        for literal in ('NaN', 'Infinity', '-Infinity', '1e309'):
+            body = (
+                f'{{"client":"{self.alice}","seq":1,"since":0,'
+                f'"events":[{{"kind":"cursor","x":{literal},"y":1}}]}}'
+            ).encode()
+            for encoding, payload in (('identity', body), ('gzip', gzip.compress(body))):
+                with self.subTest(literal=literal, encoding=encoding):
+                    req_headers = {**headers, 'Content-Encoding': encoding}
+                    async with self.http.post(self.room + '/live', data=payload, headers=req_headers) as response:
+                        self.assertEqual(response.status, 400)
+
+        # Alice was never registered and can still join cleanly at seq=1.
+        after = await self.live(self.bob, 2, 0)
+        self.assertNotIn(self.alice, self.roster(after))
+        self.assertEqual(after['events'], [])
+        await self.live(self.alice, 1, 0, [{'kind': 'cursor', 'x': 5, 'y': 6}])
+
+    async def test_live_high_ratio_gzip_bomb_rejected_with_bounded_decompression(self):
+        bomb = gzip.compress(b'\x00' * (2 * 1024 * 1024), compresslevel=6)
+        self.assertLess(len(bomb), server.LIVE_MAX_BODY)
+        with patch.object(
+            server, 'decompress_gzip_limited', wraps=server.decompress_gzip_limited
+        ) as spy:
+            async with self.http.post(
+                self.room + '/live',
+                data=bomb,
+                headers={'Content-Type': 'application/json', 'Content-Encoding': 'gzip'},
+            ) as response:
+                self.assertEqual(response.status, 413)
+            self.assertEqual(spy.call_count, 1)
+            raw_arg, limit_arg = spy.call_args.args
+            self.assertEqual(raw_arg[:2], b'\x1f\x8b')
+            self.assertEqual(limit_arg, server.LIVE_MAX_BODY)
+        await self.live(self.alice, 1, 0)

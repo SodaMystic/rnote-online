@@ -17,6 +17,7 @@ adw = { workspace = true }
 anyhow = { workspace = true }
 approx = { workspace = true }
 async-fs = { workspace = true }
+async-tungstenite = { version = "0.35", features = ["smol-runtime", "futures-rustls-webpki-roots"] }
 base64 = { workspace = true }
 blocking = { workspace = true }
 cairo-rs = { workspace = true }
@@ -51,6 +52,7 @@ rough_piet = { workspace = true }
 roughr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+smol = { workspace = true }
 svg = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

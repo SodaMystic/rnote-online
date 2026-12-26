@@ -1,10 +1,14 @@
-use super::{LASER_LIFE, Mode, Point, RnCanvas};
-use gtk4::{gdk, prelude::*, subclass::prelude::*};
+use super::super::ws_proto::Tool;
+use super::{LASER_LIFE, Mode, Point, Preview, RnCanvas};
+use gtk4::{prelude::*, subclass::prelude::*};
 use rnote_engine::ext::GrapheneRectExt;
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
+
+const DEFAULT_LOCAL_LASER_RGBA: [f64; 4] = [0xDC as f64 / 255.0, 0x47 as f64 / 255.0, 0x65 as f64 / 255.0, 1.0];
+
 pub(crate) fn tick(canvas: &RnCanvas) {
     let mut slot = canvas.imp().online_session.borrow_mut();
     let Some(session) = slot.as_mut() else { return };
@@ -28,41 +32,174 @@ pub(crate) fn tick(canvas: &RnCanvas) {
 pub(super) fn expire_laser(trail: &mut VecDeque<(Point, Instant)>, now: Instant) {
     while trail
         .front()
-        .is_some_and(|(_, t)| now.duration_since(*t) >= LASER_LIFE)
+        .is_some_and(|(_, t)| now.saturating_duration_since(*t) >= LASER_LIFE)
     {
         trail.pop_front();
     }
 }
 
-fn set_color(cx: &cairo::Context, color: &str, alpha: f64) {
-    let color = gdk::RGBA::parse(color).unwrap_or(gdk::RGBA::BLACK);
-    cx.set_source_rgba(
-        color.red() as f64,
-        color.green() as f64,
-        color.blue() as f64,
-        alpha,
-    );
+#[inline]
+fn set_rgba(cx: &cairo::Context, rgba: [f64; 4], alpha: f64) {
+    cx.set_source_rgba(rgba[0], rgba[1], rgba[2], alpha);
+}
+
+#[inline]
+fn stroke_width_for_pressure(base_width: f64, pressure: f64) -> f64 {
+    (base_width * (0.3 + 0.7 * pressure)).clamp(0.1, 1e5)
+}
+
+#[inline]
+fn quad_to_cubic_controls(q0: [f64; 2], q1: [f64; 2], q2: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let c1 = [
+        q0[0] + (2.0 / 3.0) * (q1[0] - q0[0]),
+        q0[1] + (2.0 / 3.0) * (q1[1] - q0[1]),
+    ];
+    let c2 = [
+        q2[0] + (2.0 / 3.0) * (q1[0] - q2[0]),
+        q2[1] + (2.0 / 3.0) * (q1[1] - q2[1]),
+    ];
+    (c1, c2)
+}
+
+/// Draw a live ink preview with local quadratic midpoint Bézier smoothing.
+/// Highlighters render in a single path with `cairo::Operator::Multiply` to avoid joint overlap.
+fn draw_preview(cx: &cairo::Context, preview: &Preview) -> Result<(), cairo::Error> {
+    let pts = &preview.points;
+    if pts.is_empty() {
+        return Ok(());
+    }
+
+    if preview.highlighter {
+        cx.save()?;
+        cx.set_operator(cairo::Operator::Multiply);
+        let alpha = if preview.rgba[3] < 0.95 {
+            preview.rgba[3].clamp(0.12, 0.92)
+        } else {
+            0.42
+        };
+        set_rgba(cx, preview.rgba, alpha);
+        let width = preview.width.clamp(0.1, 1e5);
+        if pts.len() == 1 {
+            cx.arc(pts[0][0], pts[0][1], width / 2.0, 0.0, std::f64::consts::TAU);
+            cx.fill()?;
+        } else if pts.len() == 2 {
+            cx.set_line_width(width);
+            cx.move_to(pts[0][0], pts[0][1]);
+            cx.line_to(pts[1][0], pts[1][1]);
+            cx.stroke()?;
+        } else {
+            cx.set_line_width(width);
+            let m0 = [(pts[0][0] + pts[1][0]) * 0.5, (pts[0][1] + pts[1][1]) * 0.5];
+            cx.move_to(pts[0][0], pts[0][1]);
+            cx.line_to(m0[0], m0[1]);
+            let mut prev_mid = m0;
+            for i in 1..(pts.len() - 1) {
+                let ctrl = [pts[i][0], pts[i][1]];
+                let next_mid = [
+                    (pts[i][0] + pts[i + 1][0]) * 0.5,
+                    (pts[i][1] + pts[i + 1][1]) * 0.5,
+                ];
+                let (c1, c2) = quad_to_cubic_controls(prev_mid, ctrl, next_mid);
+                cx.curve_to(c1[0], c1[1], c2[0], c2[1], next_mid[0], next_mid[1]);
+                prev_mid = next_mid;
+            }
+            let last = pts[pts.len() - 1];
+            cx.line_to(last[0], last[1]);
+            cx.stroke()?;
+        }
+        cx.restore()?;
+        return Ok(());
+    }
+
+    let alpha = (preview.rgba[3] * 0.85).clamp(0.05, 1.0);
+    set_rgba(cx, preview.rgba, alpha);
+
+    match pts.len() {
+        1 => {
+            let w = stroke_width_for_pressure(preview.width, pts[0][2]);
+            cx.arc(pts[0][0], pts[0][1], w / 2.0, 0.0, std::f64::consts::TAU);
+            cx.fill()?;
+        }
+        2 => {
+            let avg_p = (pts[0][2] + pts[1][2]) * 0.5;
+            cx.set_line_width(stroke_width_for_pressure(preview.width, avg_p));
+            cx.move_to(pts[0][0], pts[0][1]);
+            cx.line_to(pts[1][0], pts[1][1]);
+            cx.stroke()?;
+        }
+        _ => {
+            let m0 = [(pts[0][0] + pts[1][0]) * 0.5, (pts[0][1] + pts[1][1]) * 0.5];
+            cx.set_line_width(stroke_width_for_pressure(
+                preview.width,
+                (pts[0][2] + pts[1][2]) * 0.5,
+            ));
+            cx.move_to(pts[0][0], pts[0][1]);
+            cx.line_to(m0[0], m0[1]);
+            cx.stroke()?;
+
+            let mut prev_mid = m0;
+            for i in 1..(pts.len() - 1) {
+                let ctrl = [pts[i][0], pts[i][1]];
+                let next_mid = [
+                    (pts[i][0] + pts[i + 1][0]) * 0.5,
+                    (pts[i][1] + pts[i + 1][1]) * 0.5,
+                ];
+                let (c1, c2) = quad_to_cubic_controls(prev_mid, ctrl, next_mid);
+                let smooth_p = 0.25 * pts[i - 1][2] + 0.5 * pts[i][2] + 0.25 * pts[i + 1][2];
+                cx.set_line_width(stroke_width_for_pressure(preview.width, smooth_p));
+                cx.move_to(prev_mid[0], prev_mid[1]);
+                cx.curve_to(c1[0], c1[1], c2[0], c2[1], next_mid[0], next_mid[1]);
+                cx.stroke()?;
+                prev_mid = next_mid;
+            }
+
+            let last = pts[pts.len() - 1];
+            let prev = pts[pts.len() - 2];
+            cx.set_line_width(stroke_width_for_pressure(
+                preview.width,
+                (prev[2] + last[2]) * 0.5,
+            ));
+            cx.move_to(prev_mid[0], prev_mid[1]);
+            cx.line_to(last[0], last[1]);
+            cx.stroke()?;
+        }
+    }
+    Ok(())
+}
+
+fn tool_hint(tool: Tool) -> Option<&'static str> {
+    match tool {
+        Tool::Brush => None,
+        Tool::Highlighter => Some("маркер"),
+        Tool::Eraser => Some("ластик"),
+        Tool::Selector => Some("выделение"),
+        Tool::Shaper => Some("фигура"),
+        Tool::Typewriter => Some("текст"),
+        Tool::Laser => Some("лазер"),
+    }
 }
 
 fn laser(
     cx: &cairo::Context,
     trail: &VecDeque<(Point, Instant)>,
-    color: &str,
+    rgba: [f64; 4],
     zoom: f64,
+    now: Instant,
 ) -> Result<(), cairo::Error> {
     let mut previous = None;
     for &([x, y, _], t) in trail {
-        let alpha = (1. - t.elapsed().as_secs_f64() / LASER_LIFE.as_secs_f64()).clamp(0., 1.);
-        set_color(cx, color, alpha);
+        let age = now.saturating_duration_since(t).as_secs_f64();
+        let alpha = (1.0 - age / LASER_LIFE.as_secs_f64()).clamp(0.0, 1.0);
+        set_rgba(cx, rgba, alpha);
         if let Some((px, py, then)) = previous
-            && t.duration_since(then) < Duration::from_millis(100)
+            && t.saturating_duration_since(then) < Duration::from_millis(100)
         {
-            cx.set_line_width(3. / zoom);
+            cx.set_line_width(3.0 / zoom);
             cx.move_to(px, py);
             cx.line_to(x, y);
             cx.stroke()?;
         }
-        cx.arc(x, y, 2.5 / zoom, 0., std::f64::consts::TAU);
+        cx.arc(x, y, 2.5 / zoom, 0.0, std::f64::consts::TAU);
         cx.fill()?;
         previous = Some((x, y, t));
     }
@@ -78,6 +215,7 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
     if live.overlays.is_empty() && live.local_laser.is_empty() {
         return Ok(());
     }
+    let now = Instant::now();
     let engine = canvas.engine_ref();
     let camera = &engine.camera;
     let zoom = camera.total_zoom();
@@ -96,72 +234,72 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
             if durable.contains_durable_id(id) {
                 continue;
             }
-            set_color(&cx, &preview.color, 0.85);
-            let mut previous = None;
-            for &[x, y, p] in &preview.points {
-                let width = (preview.width * (0.3 + 0.7 * p)).clamp(0.1, 1e5);
-                if let Some((px, py)) = previous {
-                    cx.set_line_width(width);
-                    cx.move_to(px, py);
-                    cx.line_to(x, y);
-                    cx.stroke()?;
-                } else {
-                    cx.arc(x, y, width / 2., 0., std::f64::consts::TAU);
-                    cx.fill()?;
-                }
-                previous = Some((x, y));
-            }
+            draw_preview(&cx, preview)?;
         }
         if let Some((mode, [x0, y0, x1, y1], _)) = overlay.activity {
-            set_color(&cx, &peer.color, 0.85);
+            set_rgba(&cx, peer.rgba, 0.85);
             cx.set_line_width(1.5 / zoom);
-            cx.set_dash(&[5. / zoom, 3. / zoom], 0.);
+            cx.set_dash(&[5.0 / zoom, 3.0 / zoom], 0.0);
             cx.rectangle(x0, y0, x1 - x0, y1 - y0);
             cx.stroke()?;
-            cx.set_dash(&[], 0.);
-            cx.set_font_size(12. / zoom);
-            cx.move_to(x0, y0 - 3. / zoom);
+            cx.set_dash(&[], 0.0);
+            cx.set_font_size(12.0 / zoom);
+            cx.move_to(x0, y0 - 3.0 / zoom);
             let activity = match mode {
                 Mode::Text => "Текст",
                 Mode::Select => "Выделение",
             };
             cx.show_text(&format!("{} · {activity}", peer.name))?;
         }
-        laser(&cx, &overlay.laser, &peer.color, zoom)?;
-        if let Some(([x, y], alpha)) = overlay
-            .cursor
-            .as_ref()
-            .and_then(|c| c.sample(Instant::now()))
+        laser(&cx, &overlay.laser, peer.rgba, zoom, now)?;
+        if let Some(cursor) = overlay.cursor.as_ref()
+            && let Some(([x, y], alpha)) = cursor.sample(now)
         {
+            let tool = cursor.tool();
             cx.save()?;
             cx.translate(x, y);
-            cx.scale(1. / zoom, 1. / zoom);
-            cx.move_to(0., 0.);
-            cx.line_to(5., 16.);
-            cx.line_to(9., 10.);
-            cx.line_to(15., 8.);
+            cx.scale(1.0 / zoom, 1.0 / zoom);
+
+            if tool == Tool::Eraser {
+                cx.arc(0.0, 0.0, 10.0, 0.0, std::f64::consts::TAU);
+                set_rgba(&cx, peer.rgba, 0.14 * alpha);
+                cx.fill_preserve()?;
+                set_rgba(&cx, peer.rgba, 0.75 * alpha);
+                cx.set_line_width(1.5);
+                cx.stroke()?;
+            }
+
+            cx.move_to(0.0, 0.0);
+            cx.line_to(5.0, 16.0);
+            cx.line_to(9.0, 10.0);
+            cx.line_to(15.0, 8.0);
             cx.close_path();
-            set_color(&cx, &peer.color, alpha);
+            set_rgba(&cx, peer.rgba, alpha);
             cx.fill_preserve()?;
-            cx.set_source_rgba(1., 1., 1., alpha);
-            cx.set_line_width(1.);
+            cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
+            cx.set_line_width(1.0);
             cx.stroke()?;
-            cx.set_font_size(12.);
-            let extents = cx.text_extents(&peer.name)?;
-            set_color(&cx, &peer.color, 0.95 * alpha);
-            cx.rectangle(11., 12., extents.x_advance() + 8., 18.);
+
+            cx.set_font_size(12.0);
+            let badge = match tool_hint(tool) {
+                Some(hint) => format!("{} · {hint}", peer.name),
+                None => peer.name.clone(),
+            };
+            let extents = cx.text_extents(&badge)?;
+            set_rgba(&cx, peer.rgba, 0.95 * alpha);
+            cx.rectangle(11.0, 12.0, extents.x_advance() + 8.0, 18.0);
             cx.fill()?;
-            cx.move_to(15., 25.);
-            cx.set_source_rgba(1., 1., 1., alpha);
-            cx.show_text(&peer.name)?;
+            cx.move_to(15.0, 25.0);
+            cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
+            cx.show_text(&badge)?;
             cx.restore()?;
         }
     }
-    let local_color = live
+    let local_rgba = live
         .peers
         .iter()
         .find(|p| p.client == live.client)
-        .map_or("#dc4765", |p| p.color.as_str());
-    laser(&cx, &live.local_laser, local_color, zoom)?;
+        .map_or(DEFAULT_LOCAL_LASER_RGBA, |p| p.rgba);
+    laser(&cx, &live.local_laser, local_rgba, zoom, now)?;
     Ok(())
 }

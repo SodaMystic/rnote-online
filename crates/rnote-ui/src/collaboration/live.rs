@@ -5,16 +5,22 @@ mod input;
 mod render;
 #[cfg(test)]
 mod tests;
-pub(crate) use input::{blur, brush_sample, hide, interrupt_brush, laser_key, laser_owns_pointer,pointer};
+pub(crate) use input::{
+    blur, brush_sample, hide, interrupt_brush, laser_key, laser_owns_pointer, pointer,
+};
 pub(crate) use render::{draw, tick};
 
-use super::{CollaborationState, EncodedBody, RnAppWindow, RnCanvas, request_limited};
-use gtk4::{gdk, glib, prelude::*, subclass::prelude::*};
-use checkpoint::ActiveBrush;
-use rnote_engine::{
-    pens::PenStyle,
-    store::StrokeKey,
+use super::{
+    CollaborationState, EncodedBody, RnAppWindow, RnCanvas, request_limited,
+    ws_client::WsHandle,
+    ws_proto::{
+        ActivityMode, FLAG_HIGHLIGHTER, LiveFrame, Tool, WsPeer, decode_pressure, encode_activity,
+        encode_cursor, encode_hide, encode_ink_cancel, encode_ink_end, encode_laser, quantize10,
+    },
 };
+use checkpoint::ActiveBrush;
+use gtk4::{gdk, glib, prelude::*, subclass::prelude::*};
+use rnote_engine::{pens::PenStyle, store::StrokeKey};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
@@ -29,19 +35,126 @@ type Bounds = [f64; 4];
 const LASER_LIFE: Duration = Duration::from_millis(1800);
 const STALE: Duration = Duration::from_secs(10);
 const MAX_POINTS: usize = 4096;
+const MAX_WS_PENDING_FRAMES: usize = 64;
+const MAX_WS_LASER_BATCH: usize = 256;
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 struct Peer {
+    client: String,
+    name: String,
+    color: String,
+    rgba: [f64; 4],
+    tool: Tool,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpPeer {
     client: String,
     name: String,
     color: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+impl From<HttpPeer> for Peer {
+    fn from(p: HttpPeer) -> Self {
+        let rgba = parse_rgba(&p.color);
+        Self {
+            client: p.client,
+            name: p.name,
+            color: p.color,
+            rgba,
+            tool: Tool::Brush,
+        }
+    }
+}
+
+impl From<WsPeer> for Peer {
+    fn from(p: WsPeer) -> Self {
+        let rgba = parse_rgba(&p.color);
+        Self {
+            client: p.client,
+            name: p.name,
+            color: p.color,
+            rgba,
+            tool: Tool::from_u8(p.tool),
+        }
+    }
+}
+
+pub(super) fn parse_rgba(color: &str) -> [f64; 4] {
+    if let Some(hex) = color.strip_prefix('#') {
+        let parse_byte = |s: &str| u8::from_str_radix(s, 16).ok();
+        match hex.len() {
+            6 => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    parse_byte(&hex[0..2]),
+                    parse_byte(&hex[2..4]),
+                    parse_byte(&hex[4..6]),
+                ) {
+                    return [r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0];
+                }
+            }
+            8 => {
+                if let (Some(r), Some(g), Some(b), Some(a)) = (
+                    parse_byte(&hex[0..2]),
+                    parse_byte(&hex[2..4]),
+                    parse_byte(&hex[4..6]),
+                    parse_byte(&hex[6..8]),
+                ) {
+                    return [
+                        r as f64 / 255.0,
+                        g as f64 / 255.0,
+                        b as f64 / 255.0,
+                        a as f64 / 255.0,
+                    ];
+                }
+            }
+            3 => {
+                let nibble = |s: &str| u8::from_str_radix(s, 16).ok().map(|v| v * 17);
+                if let (Some(r), Some(g), Some(b)) = (
+                    nibble(&hex[0..1]),
+                    nibble(&hex[1..2]),
+                    nibble(&hex[2..3]),
+                ) {
+                    return [r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0];
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Ok(c) = gdk::RGBA::parse(color) {
+        return [
+            c.red() as f64,
+            c.green() as f64,
+            c.blue() as f64,
+            c.alpha() as f64,
+        ];
+    }
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
     Text,
     Select,
+}
+
+impl From<ActivityMode> for Mode {
+    fn from(mode: ActivityMode) -> Self {
+        match mode {
+            ActivityMode::Select => Self::Select,
+            ActivityMode::Text => Self::Text,
+        }
+    }
+}
+
+impl From<Mode> for ActivityMode {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Select => Self::Select,
+            Mode::Text => Self::Text,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -86,13 +199,15 @@ struct Incoming {
     #[serde(flatten)]
     event: Event,
 }
+
 #[derive(Deserialize)]
 struct Reply {
     cursor: u64,
     reset: bool,
     events: Vec<Incoming>,
-    peers: Vec<Peer>,
+    peers: Vec<HttpPeer>,
 }
+
 #[derive(Serialize)]
 struct Poll<'a> {
     client: &'a str,
@@ -104,8 +219,11 @@ struct Poll<'a> {
 #[derive(Debug)]
 struct Preview {
     points: Vec<Point>,
+    last_x10: i64,
+    last_y10: i64,
     width: f64,
-    color: String,
+    rgba: [f64; 4],
+    highlighter: bool,
     updated: Instant,
 }
 
@@ -120,12 +238,19 @@ struct Overlay {
 #[derive(Debug, Default)]
 pub(super) struct Live {
     client: String,
+    ws_mode: bool,
+    ws_tx: Option<WsHandle>,
+    durable_wakeup: Option<smol::channel::Sender<()>>,
     reconnecting: bool,
     peers: Vec<Peer>,
+    peer_id_map: BTreeMap<u16, String>,
     overlays: BTreeMap<String, Overlay>,
     pending: VecDeque<Event>,
+    ws_pending_frames: VecDeque<Vec<u8>>,
+    ws_laser_batch: Vec<Point>,
     cursor: Option<Point>,
     cursor_dirty: bool,
+    local_tool: Tool,
     brush: Option<ActiveBrush>,
     activity: Option<(Mode, Bounds)>,
     laser_held: bool,
@@ -161,7 +286,7 @@ pub(crate) fn roster(canvas: &RnCanvas) -> Option<(String, String)> {
     Some((title, tooltip.join("\n")))
 }
 
-fn refresh_title(canvas: &RnCanvas) {
+pub(super) fn refresh_title(canvas: &RnCanvas) {
     if let Some(window) = canvas.root().and_downcast::<RnAppWindow>()
         && window.active_tab_canvas().as_ref() == Some(canvas)
     {
@@ -169,15 +294,17 @@ fn refresh_title(canvas: &RnCanvas) {
     }
 }
 
-pub(super) fn start(canvas: &RnCanvas, url: &str, client: String, running: Rc<Cell<bool>>) {
-    canvas
-        .imp()
-        .online_session
-        .borrow_mut()
-        .as_mut()
-        .unwrap()
-        .live
-        .client = client.clone();
+/// Legacy HTTP `/live` polling loop — started ONLY when WS handshake reports `FallbackToHttp`.
+pub(super) fn start_http_fallback(
+    canvas: &RnCanvas,
+    url: &str,
+    client: String,
+    running: Rc<Cell<bool>>,
+) {
+    if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
+        session.live.switch_to_http_fallback();
+        session.live.client = client.clone();
+    }
     let weak = canvas.downgrade();
     let url = format!("{url}/live");
     glib::spawn_future_local(async move {
@@ -232,7 +359,9 @@ pub(super) fn start(canvas: &RnCanvas, url: &str, client: String, running: Rc<Ce
                         let reconnected = std::mem::take(&mut live.reconnecting);
                         let (changed, redraw, moved) =
                             live.receive(reply, &client, &session.state.borrow());
-                        if moved {last_activity=started;}
+                        if moved {
+                            last_activity = started;
+                        }
                         backoff = Duration::from_millis(200);
                         let interval = if last_activity.elapsed() < Duration::from_secs(3) {
                             40
@@ -293,6 +422,365 @@ async fn exchange(agent: &ureq::Agent, url: &str, poll: Poll<'_>) -> anyhow::Res
 }
 
 impl Live {
+    pub(super) fn init_ws(
+        &mut self,
+        client: String,
+        durable_wakeup: smol::channel::Sender<()>,
+    ) {
+        self.client = client;
+        self.ws_mode = true;
+        self.durable_wakeup = Some(durable_wakeup);
+    }
+
+    pub(super) fn set_client(&mut self, client: String) {
+        self.client = client;
+    }
+
+    pub(super) fn attach_ws(&mut self, ws: WsHandle) {
+        self.ws_mode = true;
+        self.ws_tx = Some(ws);
+    }
+
+    pub(super) fn detach_ws(&mut self, reconnecting: bool) -> (bool, bool) {
+        if let Some(ws) = self.ws_tx.take() {
+            ws.close();
+        }
+        let changed = self.reconnecting != reconnecting || !self.peers.is_empty();
+        let redraw = !self.overlays.is_empty();
+        self.reconnecting = reconnecting;
+        self.peers.clear();
+        self.peer_id_map.clear();
+        self.overlays.clear();
+        self.ws_pending_frames.clear();
+        self.ws_laser_batch.clear();
+        self.cursor_dirty = true;
+        (changed, redraw)
+    }
+
+    pub(super) fn close_ws(&mut self) {
+        if let Some(ws) = self.ws_tx.take() {
+            ws.close();
+        }
+        if let Some(wake) = self.durable_wakeup.take() {
+            let _ = wake.try_send(());
+            wake.close();
+        }
+    }
+
+    pub(super) fn switch_to_http_fallback(&mut self) {
+        if let Some(ws) = self.ws_tx.take() {
+            ws.close();
+        }
+        self.ws_mode = false;
+        self.ws_pending_frames.clear();
+        self.ws_laser_batch.clear();
+        self.peer_id_map.clear();
+        self.cursor_dirty = true;
+    }
+
+    pub(super) fn notify_durable_wakeup(&self) {
+        if let Some(wake) = &self.durable_wakeup {
+            let _ = wake.try_send(());
+        }
+    }
+
+    pub(super) fn has_ws_pending(&self) -> bool {
+        self.cursor_dirty
+            || !self.ws_pending_frames.is_empty()
+            || !self.ws_laser_batch.is_empty()
+            || self.brush.is_some()
+    }
+
+    fn send_ws_immediate(&mut self, frame: Vec<u8>) {
+        if let Some(ws) = &self.ws_tx {
+            ws.send_live(frame);
+        }
+    }
+
+    fn push_ws_frame(&mut self, frame: Vec<u8>) {
+        if self.ws_pending_frames.len() >= MAX_WS_PENDING_FRAMES {
+            self.ws_pending_frames.pop_front();
+        }
+        self.ws_pending_frames.push_back(frame);
+    }
+
+    fn record_laser_sample(&mut self, point: Point) {
+        if self.ws_mode {
+            if self.ws_laser_batch.len() >= MAX_WS_LASER_BATCH {
+                self.ws_laser_batch.remove(0);
+            }
+            self.ws_laser_batch.push(point);
+        } else {
+            self.sample(None, point);
+        }
+    }
+
+    /// Re-announce local cursor/tool/active stroke after a WebSocket (re)connect.
+    pub(super) fn on_ws_welcome_ready(&mut self) {
+        self.cursor_dirty = true;
+        if let Some(active) = &self.brush {
+            for frame in active.ws_checkpoint_frames() {
+                self.send_ws_immediate(frame);
+            }
+        }
+        if let Some((mode, bounds)) = self.activity {
+            self.send_ws_immediate(encode_activity(mode.into(), Some(bounds)));
+        }
+    }
+
+    pub(super) fn on_ws_peers(
+        &mut self,
+        ws_peers: Vec<WsPeer>,
+        reset_overlays: bool,
+    ) -> (bool, bool) {
+        let reconnected = std::mem::take(&mut self.reconnecting);
+        self.peer_id_map.clear();
+        for p in &ws_peers {
+            self.peer_id_map.insert(p.peer_id, p.client.clone());
+        }
+        let next_peers: Vec<Peer> = ws_peers.into_iter().map(Peer::from).collect();
+        let roster_changed = reconnected || self.peers != next_peers;
+        let mut redraw = reset_overlays || roster_changed;
+        self.peers = next_peers;
+        if reset_overlays {
+            self.overlays.clear();
+        }
+        self.overlays
+            .retain(|id, _| self.peers.iter().any(|peer| &peer.client == id));
+        for peer in &self.peers {
+            if let Some(overlay) = self.overlays.get_mut(&peer.client)
+                && let Some(cursor) = overlay.cursor.as_mut()
+            {
+                redraw |= cursor.set_tool(peer.tool);
+            }
+        }
+        (roster_changed, redraw)
+    }
+
+    pub(super) fn on_ws_live_frame(
+        &mut self,
+        peer_id: u16,
+        frame: LiveFrame,
+        state: &CollaborationState,
+    ) -> bool {
+        let Some(sender) = self.peer_id_map.get(&peer_id).cloned() else {
+            return false;
+        };
+        if sender == self.client {
+            return false;
+        }
+        let now = Instant::now();
+        if matches!(
+            frame,
+            LiveFrame::Activity { bounds: None, .. } | LiveFrame::Hide
+        ) && !self.overlays.contains_key(&sender)
+        {
+            return false;
+        }
+
+        let overlay = self.overlays.entry(sender.clone()).or_default();
+        match frame {
+            LiveFrame::Cursor { tool, x, y } => {
+                if let Some(peer) = self.peers.iter_mut().find(|p| p.client == sender) {
+                    peer.tool = tool;
+                }
+                match &mut overlay.cursor {
+                    Some(cursor) => {
+                        cursor.move_to([x, y], tool, now);
+                    }
+                    None => {
+                        overlay.cursor = Some(cursor::Cursor::new([x, y], tool, now));
+                    }
+                }
+            }
+            LiveFrame::Hide => {
+                overlay.cursor = None;
+            }
+            LiveFrame::InkBegin {
+                flags,
+                id,
+                x,
+                y,
+                p,
+                width,
+                rgba,
+            } => {
+                if state.contains_durable_id(&id) {
+                    return false;
+                }
+                if overlay.previews.len() >= 32 {
+                    overlay.previews.pop_first();
+                }
+                overlay.previews.insert(
+                    id,
+                    Preview {
+                        points: vec![[x, y, decode_pressure(p)]],
+                        last_x10: quantize10(x),
+                        last_y10: quantize10(y),
+                        width: width as f64,
+                        rgba: [
+                            rgba[0] as f64 / 255.0,
+                            rgba[1] as f64 / 255.0,
+                            rgba[2] as f64 / 255.0,
+                            rgba[3] as f64 / 255.0,
+                        ],
+                        highlighter: (flags & FLAG_HIGHLIGHTER) != 0,
+                        updated: now,
+                    },
+                );
+            }
+            LiveFrame::InkPoints { id, deltas } => {
+                if let Some(preview) = overlay.previews.get_mut(&id) {
+                    if preview.points.len() + deltas.len() > MAX_POINTS {
+                        let mut keep = false;
+                        preview.points.retain(|_| {
+                            keep = !keep;
+                            keep
+                        });
+                    }
+                    for (dx10, dy10, p) in deltas.into_iter().take(512) {
+                        preview.last_x10 = preview.last_x10.saturating_add(dx10 as i64);
+                        preview.last_y10 = preview.last_y10.saturating_add(dy10 as i64);
+                        preview.points.push([
+                            preview.last_x10 as f64 / 10.0,
+                            preview.last_y10 as f64 / 10.0,
+                            decode_pressure(p),
+                        ]);
+                    }
+                    preview.updated = now;
+                }
+            }
+            LiveFrame::InkAbsPoints { id, points } => {
+                if let Some(preview) = overlay.previews.get_mut(&id) {
+                    if preview.points.len() + points.len() > MAX_POINTS {
+                        let mut keep = false;
+                        preview.points.retain(|_| {
+                            keep = !keep;
+                            keep
+                        });
+                    }
+                    for (x, y, p) in points.into_iter().take(512) {
+                        preview.last_x10 = quantize10(x);
+                        preview.last_y10 = quantize10(y);
+                        preview.points.push([x, y, decode_pressure(p)]);
+                    }
+                    preview.updated = now;
+                }
+            }
+            LiveFrame::InkEnd { id } => {
+                if let Some(preview) = overlay.previews.get_mut(&id) {
+                    preview.updated = now;
+                }
+            }
+            LiveFrame::InkCancel { id } => {
+                overlay.previews.remove(&id);
+            }
+            LiveFrame::Laser { points } => {
+                for point in points.into_iter().take(256) {
+                    push_laser(&mut overlay.laser, point, now);
+                }
+            }
+            LiveFrame::Activity { mode, bounds } => {
+                let mode = Mode::from(mode);
+                overlay.activity = bounds.map(|b| (mode, b, now));
+            }
+        }
+        true
+    }
+
+    pub(super) fn prune_stale_and_durable(&mut self, state: &CollaborationState) -> bool {
+        let mut redraw = false;
+        for overlay in self.overlays.values_mut() {
+            if overlay
+                .activity
+                .is_some_and(|(_, _, t)| t.elapsed() >= STALE)
+            {
+                overlay.activity = None;
+                redraw = true;
+            }
+            let old = overlay.previews.len();
+            overlay
+                .previews
+                .retain(|id, p| !state.contains_durable_id(id) && p.updated.elapsed() < STALE);
+            redraw |= old != overlay.previews.len();
+        }
+        redraw
+    }
+
+    /// Flush batched cursor, tool, activity, ink deltas, and laser frames over WebSocket (~60Hz).
+    pub(super) fn flush_ws(&mut self, canvas: &RnCanvas) {
+        if !self.ws_mode || self.ws_tx.is_none() {
+            return;
+        }
+        let engine = canvas.engine_ref();
+        if self
+            .brush
+            .as_ref()
+            .is_some_and(|active| engine.active_brush().map(|(k, _)| k) != Some(active.key))
+        {
+            self.finish_brush(true);
+        }
+
+        let tool = input::detect_tool(canvas, &engine, self);
+        if tool != self.local_tool {
+            self.local_tool = tool;
+            if self.cursor.is_some() {
+                self.cursor_dirty = true;
+            }
+        }
+
+        let mode = match engine.current_pen_style_w_override() {
+            PenStyle::Selector => Some(Mode::Select),
+            PenStyle::Typewriter => Some(Mode::Text),
+            _ => None,
+        };
+        let activity = mode
+            .filter(|_| canvas.is_mapped() && canvas.has_focus())
+            .and_then(|mode| {
+                let b = engine.current_pen_bounds()?;
+                Some((mode, [b.mins.x, b.mins.y, b.maxs.x, b.maxs.y]))
+            });
+        drop(engine);
+
+        if activity != self.activity {
+            let mode_to_send = activity
+                .or(self.activity)
+                .map_or(ActivityMode::Select, |(m, _)| m.into());
+            let frame = encode_activity(mode_to_send, activity.map(|(_, b)| b));
+            self.activity = activity;
+            self.send_ws_immediate(frame);
+        }
+
+        if self.cursor_dirty {
+            let frame = match self.cursor {
+                Some([x, y, _]) => encode_cursor(self.local_tool, x, y),
+                None => encode_hide(),
+            };
+            self.cursor_dirty = false;
+            self.send_ws_immediate(frame);
+        }
+
+        if let Some(active) = &mut self.brush {
+            let mut delta_frames = Vec::new();
+            active.flush_ws(&mut delta_frames);
+            for frame in delta_frames {
+                self.push_ws_frame(frame);
+            }
+        }
+
+        while let Some(frame) = self.ws_pending_frames.pop_front() {
+            self.send_ws_immediate(frame);
+        }
+
+        if !self.ws_laser_batch.is_empty() {
+            let frames = encode_laser(&self.ws_laser_batch);
+            self.ws_laser_batch.clear();
+            for frame in frames {
+                self.send_ws_immediate(frame);
+            }
+        }
+    }
+
     fn queue(&mut self, event: Event) {
         // Live samples are disposable. Never accumulate a backlog during an outage.
         if self.pending.len() >= 64 {
@@ -318,13 +806,34 @@ impl Live {
     }
 
     fn finish_brush(&mut self, cancel: bool) {
-        if let Some(active) = self.brush.take() {
-            let id=active.id;
-            self.queue(if cancel {
-                Event::Cancel { id }
+        if let Some(mut active) = self.brush.take() {
+            if self.ws_mode {
+                let mut trailing = Vec::new();
+                if !cancel {
+                    active.flush_ws(&mut trailing);
+                }
+                while let Some(frame) = self.ws_pending_frames.pop_front() {
+                    self.send_ws_immediate(frame);
+                }
+                for frame in trailing {
+                    self.send_ws_immediate(frame);
+                }
+                let end_frame = if cancel {
+                    encode_ink_cancel(&active.id)
+                } else {
+                    encode_ink_end(&active.id)
+                };
+                if let Ok(frame) = end_frame {
+                    self.send_ws_immediate(frame);
+                }
             } else {
-                Event::End { id }
-            });
+                let id = active.id;
+                self.queue(if cancel {
+                    Event::Cancel { id }
+                } else {
+                    Event::End { id }
+                });
+            }
         }
     }
 
@@ -365,27 +874,35 @@ impl Live {
             });
             self.cursor_dirty = false;
         }
-        self.drain_input(&mut events,heartbeat || self.reconnecting);
+        self.drain_input(&mut events, heartbeat || self.reconnecting);
         events
     }
 
-    fn drain_input(&mut self,events:&mut Vec<Event>,checkpoint:bool){
-        if checkpoint && let Some(active)=&self.brush {
+    fn drain_input(&mut self, events: &mut Vec<Event>, checkpoint: bool) {
+        if checkpoint && let Some(active) = &self.brush {
             // The checkpoint already includes samples awaiting transmission. Replaying
             // those packets after the replacement would double back over the same path.
-            self.pending.retain(|e|!matches!(e,Event::Begin{id,..}|Event::Append{id,..} if id==&active.id));
+            self.pending.retain(|e| {
+                !matches!(e, Event::Begin { id, .. } | Event::Append { id, .. } if id == &active.id)
+            });
             active.checkpoint(events);
         }
         // At most 128 checkpoint triples and 128 queued triples fit the 32 KiB request.
         events.extend(self.pending.drain(..self.pending.len().min(4)));
     }
 
-    fn receive(&mut self, reply: Reply, client: &str, state: &CollaborationState) -> (bool, bool,bool) {
+    fn receive(
+        &mut self,
+        reply: Reply,
+        client: &str,
+        state: &CollaborationState,
+    ) -> (bool, bool, bool) {
         let now = Instant::now();
-        let roster_changed = self.peers != reply.peers;
+        let next_peers: Vec<Peer> = reply.peers.into_iter().map(Peer::from).collect();
+        let roster_changed = self.peers != next_peers;
         let mut redraw = reply.reset || roster_changed;
-        let mut moved=false;
-        self.peers = reply.peers;
+        let mut moved = false;
+        self.peers = next_peers;
         if reply.reset {
             self.overlays.clear();
         }
@@ -410,8 +927,11 @@ impl Live {
             let overlay = self.overlays.entry(sender.clone()).or_default();
             match event {
                 Event::Cursor { x, y } => match &mut overlay.cursor {
-                    Some(cursor) => moved |= cursor.move_to([x, y], now),
-                    None => {overlay.cursor = Some(cursor::Cursor::new([x, y], now));moved=true;},
+                    Some(cursor) => moved |= cursor.move_to([x, y], Tool::Brush, now),
+                    None => {
+                        overlay.cursor = Some(cursor::Cursor::new([x, y], Tool::Brush, now));
+                        moved = true;
+                    }
                 },
                 Event::Hide => overlay.cursor = None,
                 Event::Begin {
@@ -429,8 +949,11 @@ impl Live {
                         id,
                         Preview {
                             points: vec![[x, y, p]],
+                            last_x10: quantize10(x),
+                            last_y10: quantize10(y),
                             width,
-                            color,
+                            rgba: parse_rgba(&color),
+                            highlighter: false,
                             updated: now,
                         },
                     );
@@ -445,7 +968,11 @@ impl Live {
                                 keep
                             });
                         }
-                        preview.points.extend(points.into_iter().take(256));
+                        for pt in points.into_iter().take(256) {
+                            preview.last_x10 = quantize10(pt[0]);
+                            preview.last_y10 = quantize10(pt[1]);
+                            preview.points.push(pt);
+                        }
                         preview.updated = now;
                     }
                 }
@@ -458,11 +985,12 @@ impl Live {
                     overlay.previews.remove(&id);
                 }
                 Event::Activity { bounds, mode } => {
-                    moved |= overlay.activity.map(|(m,b,_)|(m,b)) != bounds.map(|b|(mode,b));
+                    moved |= overlay.activity.map(|(m, b, _)| (m, b))
+                        != bounds.map(|b| (mode, b));
                     overlay.activity = bounds.map(|b| (mode, b, now))
                 }
                 Event::Laser { points } => {
-                    moved=true;
+                    moved = true;
                     for point in points.into_iter().take(256) {
                         push_laser(&mut overlay.laser, point, now);
                     }
@@ -473,21 +1001,8 @@ impl Live {
                 Event::Begin { .. } => {}
             }
         }
-        for overlay in self.overlays.values_mut() {
-            if overlay
-                .activity
-                .is_some_and(|(_, _, t)| t.elapsed() >= STALE)
-            {
-                overlay.activity = None;
-                redraw = true;
-            }
-            let old = overlay.previews.len();
-            overlay
-                .previews
-                .retain(|id, p| !state.contains_durable_id(id) && p.updated.elapsed() < STALE);
-            redraw |= old != overlay.previews.len();
-        }
-        (roster_changed, redraw,moved)
+        redraw |= self.prune_stale_and_durable(state);
+        (roster_changed, redraw, moved)
     }
 }
 

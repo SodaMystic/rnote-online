@@ -5,17 +5,20 @@ import asyncio
 import gzip
 import hashlib
 import json
+import math
 import os
 import secrets
+import sys
 import time
 import zlib
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from aiohttp import http_exceptions, web
+from aiohttp import WSCloseCode, http_exceptions, web
 from live import MAX_BODY as LIVE_MAX_BODY
 from live import LiveRoom
+from ws import WsRoom, make_ws_handler
 
 MAX_STROKES = 20_000
 MAX_ROOMS = 100
@@ -82,6 +85,7 @@ class Room:
     snapshot_cache_gzip: bytes | None = None
     active_waiters: set[str] = field(default_factory=set)
     live: LiveRoom = field(default_factory=LiveRoom)
+    ws: WsRoom = field(default_factory=WsRoom)
 
 
 class _PayloadTooLargeError(Exception):
@@ -89,12 +93,31 @@ class _PayloadTooLargeError(Exception):
         self.actual_size = actual_size
 
 
+def _reject_json_constant(value: str):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def _parse_finite_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"Non-finite JSON float: {value}")
+    return parsed
+
+
+def load_json_strict(raw: bytes | str):
+    return json.loads(
+        raw,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+    )
+
+
 def dump_compact(obj) -> bytes:
-    return json.dumps(obj, separators=(",", ":")).encode()
+    return json.dumps(obj, separators=(",", ":"), allow_nan=False).encode()
 
 
 def stroke_entry_size(key: str, raw_bytes: bytes) -> int:
-    return len(raw_bytes) + len(json.dumps(key).encode()) + 2
+    return len(raw_bytes) + len(json.dumps(key, allow_nan=False).encode()) + 2
 
 
 def decompress_gzip_limited(data: bytes, max_bytes: int) -> bytes:
@@ -104,13 +127,14 @@ def decompress_gzip_limited(data: bytes, max_bytes: int) -> bytes:
     chunks = []
     total = 0
     chunk_size = 64 * 1024
+    decompress_step = 256 * 1024
     view = memoryview(data)
     offset = 0
     while offset < len(view):
         chunk = view[offset : offset + chunk_size]
         offset += chunk_size
         remaining = max_bytes - total
-        piece = dec.decompress(chunk, remaining + 1)
+        piece = dec.decompress(chunk, min(remaining + 1, decompress_step))
         total += len(piece)
         if total > max_bytes:
             raise _PayloadTooLargeError(total)
@@ -118,7 +142,9 @@ def decompress_gzip_limited(data: bytes, max_bytes: int) -> bytes:
             chunks.append(piece)
         while dec.unconsumed_tail:
             remaining = max_bytes - total
-            piece = dec.decompress(dec.unconsumed_tail, remaining + 1)
+            piece = dec.decompress(
+                dec.unconsumed_tail, min(remaining + 1, decompress_step)
+            )
             total += len(piece)
             if total > max_bytes:
                 raise _PayloadTooLargeError(total)
@@ -128,21 +154,21 @@ def decompress_gzip_limited(data: bytes, max_bytes: int) -> bytes:
             if dec.unused_data or offset < len(view):
                 raise zlib.error("Trailing data after gzip stream")
             break
+    if not dec.eof:
+        raise zlib.error("Truncated gzip stream")
     tail = dec.flush()
     total += len(tail)
     if total > max_bytes:
         raise _PayloadTooLargeError(total)
     if tail:
         chunks.append(tail)
-    if not dec.eof:
-        raise zlib.error("Truncated gzip stream")
     return b"".join(chunks)
 
 
 def _decode_json_body(raw: bytes, is_gzip: bool, max_bytes: int):
     if is_gzip:
         raw = decompress_gzip_limited(raw, max_bytes)
-    data = json.loads(raw)
+    data = load_json_strict(raw)
     return data, raw
 
 
@@ -177,7 +203,7 @@ def _build_snapshot_response_body(
     for i, (key, val_raw) in enumerate(stroke_items):
         if i:
             parts.append(b",")
-        parts.append(json.dumps(key).encode())
+        parts.append(json.dumps(key, allow_nan=False).encode())
         parts.append(b":")
         parts.append(val_raw)
     parts.append(b'},"revision":')
@@ -309,6 +335,8 @@ def _serialize_room_for_disk(
     revision: int,
     updated_at: float,
 ) -> bytes:
+    if not math.isfinite(updated_at):
+        raise ValueError("Non-finite updated_at")
     parts = [
         b'{"protocol":1,"document":',
         document_raw,
@@ -317,7 +345,7 @@ def _serialize_room_for_disk(
     for i, (key, val_raw) in enumerate(stroke_items):
         if i:
             parts.append(b",")
-        parts.append(json.dumps(key).encode())
+        parts.append(json.dumps(key, allow_nan=False).encode())
         parts.append(b":")
         parts.append(val_raw)
     parts.append(b'},"revision":')
@@ -343,10 +371,15 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
         try:
             raw_gz = path.read_bytes()
             raw = decompress_gzip_limited(raw_gz, REQUEST_MAX_BYTES)
-            data = json.loads(raw)
+            data = load_json_strict(raw)
             if not isinstance(data, dict) or data.get("protocol") != 1:
                 continue
-            updated_at = float(data.get("updated_at", path.stat().st_mtime))
+            updated_at_raw = data.get("updated_at", path.stat().st_mtime)
+            if isinstance(updated_at_raw, bool) or not isinstance(updated_at_raw, (int, float)):
+                continue
+            updated_at = float(updated_at_raw)
+            if not math.isfinite(updated_at):
+                continue
             if now_wall - updated_at > TTL:
                 path.unlink(missing_ok=True)
                 continue
@@ -412,25 +445,36 @@ async def _flush_room(
 async def read_json_body(request, max_bytes=None):
     if max_bytes is None:
         max_bytes = REQUEST_MAX_BYTES
-    encoding = request.headers.get("Content-Encoding", "").strip().lower()
+    encodings = request.headers.getall("Content-Encoding", [])
+    if len(encodings) > 1:
+        raise web.HTTPBadRequest(text="Unsupported Content-Encoding")
+    encoding = encodings[0].strip().lower() if encodings else ""
     if encoding not in ("", "identity", "gzip"):
         raise web.HTTPBadRequest(text="Unsupported Content-Encoding")
     is_gzip = encoding == "gzip"
+    if request.content_length is not None and request.content_length > max_bytes:
+        raise web.HTTPRequestEntityTooLarge(
+            max_size=max_bytes, actual_size=request.content_length
+        )
+    body = bytearray()
+    chunk_size = min(64 * 1024, max_bytes + 1)
     try:
-        raw = await request.clone(client_max_size=max_bytes + 1).read()
+        async for chunk in request.content.iter_chunked(chunk_size):
+            if len(body) + len(chunk) > max_bytes:
+                raise web.HTTPRequestEntityTooLarge(
+                    max_size=max_bytes, actual_size=len(body) + len(chunk)
+                )
+            body.extend(chunk)
     except http_exceptions.ContentEncodingError:
         raise web.HTTPBadRequest(text="Invalid gzip body")
-    if len(raw) > max_bytes:
-        raise web.HTTPRequestEntityTooLarge(
-            max_size=max_bytes, actual_size=len(raw)
-        )
+    raw = bytes(body)
     try:
         if is_gzip or len(raw) >= GZIP_MIN_BYTES:
             data, raw = await asyncio.to_thread(
                 _decode_json_body, raw, is_gzip, max_bytes
             )
         else:
-            data = json.loads(raw)
+            data = load_json_strict(raw)
     except _PayloadTooLargeError as err:
         raise web.HTTPRequestEntityTooLarge(
             max_size=max_bytes, actual_size=err.actual_size
@@ -454,7 +498,13 @@ def get_room(request):
 
 
 def prune_stale_clients(room: Room, now: float):
-    stale = [cid for cid, rec in room.clients.items() if now - rec.last_seen > CLIENT_TTL]
+    active_ws = room.ws.client_ids()
+    stale = [
+        cid for cid, rec in room.clients.items()
+        if now - rec.last_seen > CLIENT_TTL
+        and cid not in active_ws
+        and cid not in room.active_waiters
+    ]
     for cid in stale:
         del room.clients[cid]
 
@@ -548,33 +598,32 @@ async def snapshot(request):
     return web.Response(body=plain, status=200, content_type="application/json")
 
 
-async def exchange(request):
-    room_token = request.match_info["room"]
-    room = get_room(request)
-    data, raw = await read_json_body(request)
-    if len(raw) >= GZIP_MIN_BYTES:
-        raw_hash = await asyncio.to_thread(_sha256_digest, raw)
-    else:
-        raw_hash = _sha256_digest(raw)
-    if request.app[ROOMS].get(room_token) is not room:
+async def apply_durable_commit(
+    *,
+    rooms: dict[str, Room],
+    room_token: str,
+    room: Room,
+    client: str,
+    seq,
+    since,
+    upserts,
+    deletes,
+    raw_hash: bytes,
+    raw_len: int,
+    wait_secs: float = 0.0,
+) -> tuple[int, list[dict], dict | None]:
+    if rooms.get(room_token) is not room:
         raise web.HTTPNotFound(text="Room not found or expired")
-
-    client, seq, since = data.get("client"), data.get("seq"), data.get("since")
-    if not isinstance(client, str) or not 16 <= len(client) <= 100:
-        raise web.HTTPBadRequest(text="Invalid client")
     if type(seq) is not int or seq < 1 or type(since) is not int or since < 0:
         raise web.HTTPBadRequest(text="Invalid sequence")
     if since > room.revision:
         raise web.HTTPConflict(text="Revision is ahead of server")
-    if room.events and since < room.events[0]["revision"] - 1:
+    if (
+        (room.events and since < room.events[0]["revision"] - 1)
+        or (not room.events and since < room.revision)
+    ):
         raise web.HTTPConflict(text="History expired; save locally and rejoin")
 
-    wait_raw = data.get("wait", 0)
-    if isinstance(wait_raw, bool) or not isinstance(wait_raw, (int, float)) or wait_raw < 0:
-        raise web.HTTPBadRequest(text="Invalid wait")
-    wait_secs = min(float(wait_raw), MAX_WAIT_SECS)
-
-    upserts, deletes = data.get("upserts", {}), data.get("deletes", [])
     validate_strokes(upserts)
     if (not isinstance(deletes, list) or len(deletes) > MAX_STROKES
             or any(not isinstance(key, str) or not 1 <= len(key) <= 100 for key in deletes)):
@@ -583,10 +632,10 @@ async def exchange(request):
         raise web.HTTPBadRequest(text="Conflicting operations")
 
     now = time.monotonic()
-    active_peers = room.clients.keys() | room.active_waiters
+    active_peers = room.clients.keys() | room.active_waiters | room.ws.client_ids()
     if client not in active_peers and len(active_peers) >= MAX_PEERS:
         prune_stale_clients(room, now)
-        active_peers = room.clients.keys() | room.active_waiters
+        active_peers = room.clients.keys() | room.active_waiters | room.ws.client_ids()
         if len(active_peers) >= MAX_PEERS:
             raise web.HTTPServiceUnavailable(text="Participant limit reached")
 
@@ -605,10 +654,7 @@ async def exchange(request):
                 event for event in room.events
                 if prev.since < event["revision"] <= prev.revision
             ]
-            return await json_response(
-                request,
-                {"revision": prev.revision, "events": filter_replay_events(replayed, client)},
-            )
+            return prev.revision, filter_replay_events(replayed, client), None
         raise web.HTTPConflict(text="Unexpected sequence")
 
     if seq != previous_seq + 1:
@@ -623,7 +669,7 @@ async def exchange(request):
             async with room.notify:
                 await asyncio.wait_for(
                     room.notify.wait_for(
-                        lambda: room.revision > since or request.app[ROOMS].get(room_token) is not room
+                        lambda: room.revision > since or rooms.get(room_token) is not room
                     ),
                     timeout=wait_secs,
                 )
@@ -631,9 +677,12 @@ async def exchange(request):
             pass
         finally:
             room.active_waiters.discard(client)
-        if request.app[ROOMS].get(room_token) is not room:
+        if rooms.get(room_token) is not room:
             raise web.HTTPNotFound(text="Room not found or expired")
-        if room.events and since < room.events[0]["revision"] - 1:
+        if (
+            (room.events and since < room.events[0]["revision"] - 1)
+            or (not room.events and since < room.revision)
+        ):
             raise web.HTTPConflict(text="History expired; save locally and rejoin")
         prev_after = room.clients.get(client)
         if seq != (prev_after.seq if prev_after is not None else 0) + 1:
@@ -643,15 +692,20 @@ async def exchange(request):
         room.updated_at = time.time()
         pending = [event for event in room.events if event["revision"] > since]
 
+    committed_event = None
+    seen_deletes: set[str] = set()
     if upserts or deletes:
         if upserts:
-            if len(raw) >= GZIP_MIN_BYTES or len(upserts) >= 8:
+            if raw_len >= GZIP_MIN_BYTES or len(upserts) >= 8:
                 upsert_raw, upsert_sizes = await asyncio.to_thread(_serialize_upserts, upserts)
-                if request.app[ROOMS].get(room_token) is not room:
+                if rooms.get(room_token) is not room:
                     raise web.HTTPNotFound(text="Room not found or expired")
                 if since > room.revision:
                     raise web.HTTPConflict(text="Revision is ahead of server")
-                if room.events and since < room.events[0]["revision"] - 1:
+                if (
+                    (room.events and since < room.events[0]["revision"] - 1)
+                    or (not room.events and since < room.revision)
+                ):
                     raise web.HTTPConflict(text="History expired; save locally and rejoin")
                 prev_after = room.clients.get(client)
                 if seq != (prev_after.seq if prev_after is not None else 0) + 1:
@@ -674,7 +728,6 @@ async def exchange(request):
                 next_strokes_bytes += new_size
             else:
                 next_strokes_bytes += new_size - old_size
-        seen_deletes = set()
         for key in deletes:
             if key in seen_deletes:
                 continue
@@ -701,9 +754,10 @@ async def exchange(request):
         room.snapshot_cache_rev = -1
         room.snapshot_cache_plain = None
         room.snapshot_cache_gzip = None
+        room.touched = now
         room.updated_at = time.time()
         room.dirty = True
-        event = {
+        committed_event = {
             "revision": room.revision,
             "client": client,
             "upserts": upserts,
@@ -715,13 +769,13 @@ async def exchange(request):
         ):
             room.events.popleft()
             room.log_bytes -= room.event_sizes.popleft()
-        room.events.append(event)
+        room.events.append(committed_event)
         room.event_sizes.append(event_size)
         room.log_bytes += event_size
         # Only echo the sender's own commit when concurrent foreign events preceded it
         # so the client resolves same-object conflicts in exact server order.
         if pending:
-            pending.append(event)
+            pending.append(committed_event)
 
     room.clients[client] = ClientRecord(
         seq=seq,
@@ -731,11 +785,63 @@ async def exchange(request):
         last_seen=now,
     )
 
-    if upserts or deletes:
+    if committed_event is not None:
+        room.ws.clear_committed_strokes(client, upserts.keys(), seen_deletes)
         async with room.notify:
             room.notify.notify_all()
+        if room.ws.has_other_peers(client):
+            await room.ws.broadcast_durable(
+                exclude_client=client,
+                revision=room.revision,
+                event=committed_event,
+                dump_fn=dump_compact,
+                gzip_min_bytes=GZIP_MIN_BYTES,
+            )
 
-    return await json_response(request, {"revision": room.revision, "events": pending})
+    return room.revision, pending, committed_event
+
+
+async def exchange(request):
+    room_token = request.match_info["room"]
+    room = get_room(request)
+    data, raw = await read_json_body(request)
+    if len(raw) >= GZIP_MIN_BYTES:
+        raw_hash = await asyncio.to_thread(_sha256_digest, raw)
+    else:
+        raw_hash = _sha256_digest(raw)
+    if request.app[ROOMS].get(room_token) is not room:
+        raise web.HTTPNotFound(text="Room not found or expired")
+
+    client, seq, since = data.get("client"), data.get("seq"), data.get("since")
+    if not isinstance(client, str) or not 16 <= len(client) <= 100:
+        raise web.HTTPBadRequest(text="Invalid client")
+
+    wait_raw = data.get("wait", 0)
+    if isinstance(wait_raw, bool) or not isinstance(wait_raw, (int, float)):
+        raise web.HTTPBadRequest(text="Invalid wait")
+    try:
+        wait_val = float(wait_raw)
+    except OverflowError:
+        raise web.HTTPBadRequest(text="Invalid wait")
+    if not math.isfinite(wait_val) or wait_val < 0:
+        raise web.HTTPBadRequest(text="Invalid wait")
+    wait_secs = min(wait_val, MAX_WAIT_SECS)
+
+    upserts, deletes = data.get("upserts", {}), data.get("deletes", [])
+    revision, pending, _committed = await apply_durable_commit(
+        rooms=request.app[ROOMS],
+        room_token=room_token,
+        room=room,
+        client=client,
+        seq=seq,
+        since=since,
+        upserts=upserts,
+        deletes=deletes,
+        raw_hash=raw_hash,
+        raw_len=len(raw),
+        wait_secs=wait_secs,
+    )
+    return await json_response(request, {"revision": revision, "events": pending})
 
 
 async def exchange_live(request):
@@ -755,8 +861,9 @@ async def exchange_live(request):
 @web.middleware
 async def security_headers(request, handler):
     response = await handler(request)
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["X-Content-Type-Options"] = "nosniff"
+    if not response.prepared:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
     return response
 
 
@@ -779,6 +886,9 @@ async def cleanup(app):
                 room.live.prune(now)
                 if now - room.touched > TTL:
                     del app[ROOMS][key]
+                    await room.ws.close_all(
+                        code=WSCloseCode.GOING_AWAY, message=b"Room expired"
+                    )
                     if state_dir is not None:
                         async with room.disk_lock:
                             await asyncio.to_thread(_delete_room_file, state_dir, key)
@@ -807,6 +917,10 @@ async def cleanup(app):
             await task
         except asyncio.CancelledError:
             pass
+    for room in list(app[ROOMS].values()):
+        await room.ws.close_all(
+            code=WSCloseCode.GOING_AWAY, message=b"Server shutting down"
+        )
     if state_dir is not None:
         for token, room in list(app[ROOMS].items()):
             if room.dirty or room.updated_at > room.saved_updated_at:
@@ -829,6 +943,7 @@ def make_app(state_dir: Path | str | None = None):
     app.router.add_get("/rooms/{room}", snapshot)
     app.router.add_post("/rooms/{room}/events", exchange)
     app.router.add_post("/rooms/{room}/live", exchange_live)
+    app.router.add_get("/rooms/{room}/ws", make_ws_handler(sys.modules[__name__]))
     app.cleanup_ctx.append(cleanup)
     return app
 

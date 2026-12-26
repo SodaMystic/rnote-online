@@ -1,8 +1,38 @@
-use super::{ActiveBrush, Event, RnCanvas, push_laser};
+use super::super::ws_proto::{FLAG_HIGHLIGHTER, Tool};
+use super::{ActiveBrush, Event, Live, RnAppWindow, RnCanvas, push_laser};
 use gtk4::{prelude::*, subclass::prelude::*};
 use rnote_compose::{penevent::PenState, penpath::Element};
-use rnote_engine::pens::PenStyle;
+use rnote_engine::{
+    Engine,
+    pens::{PenStyle, pensconfig::brushconfig::BrushStyle},
+};
 use std::time::Instant;
+
+pub(super) fn detect_tool(canvas: &RnCanvas, engine: &Engine, live: &Live) -> Tool {
+    if live.laser_held || live.laser_drag || engine.is_laser_tool() {
+        return Tool::Laser;
+    }
+    match engine.current_pen_style_w_override() {
+        PenStyle::Brush => {
+            let is_marker = canvas
+                .root()
+                .and_downcast::<RnAppWindow>()
+                .is_some_and(|w| {
+                    w.engine_config().read().pens_config.brush_config.style == BrushStyle::Marker
+                });
+            if is_marker {
+                Tool::Highlighter
+            } else {
+                Tool::Brush
+            }
+        }
+        PenStyle::Eraser => Tool::Eraser,
+        PenStyle::Selector => Tool::Selector,
+        PenStyle::Shaper => Tool::Shaper,
+        PenStyle::Typewriter => Tool::Typewriter,
+        PenStyle::Tools => Tool::Brush,
+    }
+}
 
 pub(crate) fn hide(canvas: &RnCanvas) {
     if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
@@ -21,9 +51,13 @@ pub(crate) fn blur(canvas: &RnCanvas) {
     interrupt_brush(canvas);
 }
 
-pub(crate) fn interrupt_brush(canvas:&RnCanvas){
-    if !canvas.is_online() {return;}
-    if let Some(session)=canvas.imp().online_session.borrow_mut().as_mut(){session.live.finish_brush(true);}
+pub(crate) fn interrupt_brush(canvas: &RnCanvas) {
+    if !canvas.is_online() {
+        return;
+    }
+    if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
+        session.live.finish_brush(true);
+    }
     // The brush creates its store entry at pointer-down. Finish its geometry/style once
     // if the widget loses focus without receiving a release, so sync cannot get stuck
     // behind an unfinished gesture or publish the engine's temporary preview style.
@@ -38,8 +72,13 @@ pub(crate) fn interrupt_brush(canvas:&RnCanvas){
     }
 }
 
-pub(crate) fn laser_owns_pointer(canvas:&RnCanvas)->bool {
-    canvas.imp().online_session.borrow().as_ref().is_some_and(|s|s.live.laser_held || s.live.laser_drag)
+pub(crate) fn laser_owns_pointer(canvas: &RnCanvas) -> bool {
+    canvas
+        .imp()
+        .online_session
+        .borrow()
+        .as_ref()
+        .is_some_and(|s| s.live.laser_held || s.live.laser_drag)
 }
 
 pub(crate) fn laser_key(canvas: &RnCanvas, pressed: bool) -> bool {
@@ -53,7 +92,10 @@ pub(crate) fn laser_key(canvas: &RnCanvas, pressed: bool) -> bool {
     {
         return false;
     }
-    session.live.laser_held = pressed;
+    if session.live.laser_held != pressed {
+        session.live.laser_held = pressed;
+        session.live.cursor_dirty = true;
+    }
     true
 }
 
@@ -68,18 +110,23 @@ pub(crate) fn pointer(canvas: &RnCanvas, element: Element, state: PenState) -> b
     if !point.iter().all(|v| v.is_finite()) {
         return false;
     }
-    live.cursor_dirty |= !live.cursor.is_some_and(|p|p[..2]==point[..2]);
+    let engine = canvas.engine_ref();
+    let tool = detect_tool(canvas, &engine, live);
+    if live.local_tool != tool {
+        live.local_tool = tool;
+        live.cursor_dirty = true;
+    }
+    live.cursor_dirty |= !live.cursor.is_some_and(|p| p[..2] == point[..2]);
     live.cursor = Some(point);
     if live.laser_held || live.laser_drag {
         live.laser_drag = state == PenState::Down;
-        live.sample(None, point);
+        live.record_laser_sample(point);
         push_laser(&mut live.local_laser, point, Instant::now());
         canvas.queue_draw();
         return true;
     }
-    let engine = canvas.engine_ref();
     if state == PenState::Down && engine.is_laser_tool() {
-        live.sample(None, point);
+        live.record_laser_sample(point);
     }
     false
 }
@@ -96,12 +143,24 @@ pub(crate) fn brush_sample(canvas: &RnCanvas, element: Element, state: PenState,
     }
     if let Some(active) = &mut live.brush {
         let same = preview.is_some_and(|(key, _)| key == active.key);
-        if !cancel && (same || state == PenState::Up) && active.record([x,y,p]) {
-            let id = active.id.clone();
-            live.sample(Some(&id), [x, y, p]);
+        if !cancel && (same || state == PenState::Up) {
+            if live.ws_mode {
+                let mut overflow = Vec::new();
+                active.record_ws([x, y, p], state == PenState::Up, &mut overflow);
+                for frame in overflow {
+                    live.push_ws_frame(frame);
+                }
+            } else if active.record([x, y, p]) {
+                let id = active.id.clone();
+                live.sample(Some(&id), [x, y, p]);
+            }
         }
         if cancel || !same {
-            live.finish_brush(cancel || state != PenState::Up);
+            let was_cancelled = cancel || state != PenState::Up;
+            live.finish_brush(was_cancelled);
+            if !was_cancelled {
+                live.notify_durable_wakeup();
+            }
         }
     }
     if live.brush.is_none()
@@ -110,21 +169,45 @@ pub(crate) fn brush_sample(canvas: &RnCanvas, element: Element, state: PenState,
     {
         let id = session.state.borrow_mut().stroke_id(key).to_owned();
         let color = style.stroke_color().unwrap_or_default();
-        let component = |c: f64| (c * 255.).round() as u8;
-        let color = format!(
-            "#{:02X}{:02X}{:02X}",
+        let component = |c: f64| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let rgba = [
             component(color.r),
             component(color.g),
-            component(color.b)
+            component(color.b),
+            component(color.a),
+        ];
+        let hex = format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2]);
+        let is_highlighter = rgba[3] < 250
+            || canvas
+                .root()
+                .and_downcast::<RnAppWindow>()
+                .is_some_and(|w| {
+                    w.engine_config().read().pens_config.brush_config.style == BrushStyle::Marker
+                });
+        let flags = if is_highlighter { FLAG_HIGHLIGHTER } else { 0 };
+        let active = ActiveBrush::new(
+            key,
+            id.clone(),
+            style.stroke_width(),
+            hex.clone(),
+            rgba,
+            flags,
+            [x, y, p],
         );
-        live.brush = Some(ActiveBrush::new(key,id.clone(),style.stroke_width(),color.clone(),[x,y,p]));
-        live.queue(Event::Begin {
-            id,
-            x,
-            y,
-            p,
-            width: style.stroke_width(),
-            color,
-        });
+        if live.ws_mode {
+            if let Some(frame) = active.ws_begin_frame() {
+                live.send_ws_immediate(frame);
+            }
+        } else {
+            live.queue(Event::Begin {
+                id,
+                x,
+                y,
+                p,
+                width: style.stroke_width(),
+                color: hex,
+            });
+        }
+        live.brush = Some(active);
     }
 }

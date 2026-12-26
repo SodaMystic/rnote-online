@@ -1,9 +1,13 @@
-//! Online rooms for the native GTK canvas. All HTTP work runs off the UI thread.
+//! Online rooms for the native GTK canvas. All network work runs off the UI thread.
 pub(crate) mod live;
+mod ws_client;
+mod ws_proto;
+
 use crate::{RnAppWindow, RnCanvas};
 use adw::prelude::*;
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use flate2::{Compression, write::GzEncoder};
+use futures::{FutureExt, select_biased};
 use gtk4::{gio, glib, subclass::prelude::*};
 use rnote_compose::penevent::PenProgress;
 use rnote_engine::engine::collaboration::{CollaborationState, StrokeChanges};
@@ -26,6 +30,13 @@ const ACTIVE_POLL_WAIT_SECS: f64 = 0.35;
 const IDLE_POLL_WAIT_SECS: f64 = 1.5;
 const IDLE_THRESHOLD: Duration = Duration::from_secs(3);
 const TYPEWRITER_ACTIVE_WINDOW: Duration = Duration::from_millis(600);
+const WS_LIVE_FLUSH_ACTIVE: Duration = Duration::from_millis(16);
+const WS_LIVE_FLUSH_IDLE: Duration = Duration::from_millis(50);
+const WS_DURABLE_CHECK_FOCUSED: Duration = Duration::from_millis(50);
+const WS_DURABLE_CHECK_IDLE: Duration = Duration::from_millis(200);
+const WS_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+const WS_RECONNECT_INITIAL: Duration = Duration::from_millis(200);
+const WS_RECONNECT_MAX: Duration = Duration::from_secs(3);
 
 #[derive(Debug)]
 pub(crate) struct OnlineSession {
@@ -65,8 +76,8 @@ struct ExchangeRequest {
     deletes: Arc<Vec<String>>,
 }
 
-#[derive(Deserialize)]
-struct ExchangeEvent {
+#[derive(Debug, Deserialize)]
+pub(self) struct ExchangeEvent {
     #[serde(default)]
     client: Option<String>,
     #[serde(default)]
@@ -84,6 +95,30 @@ struct Exchange {
 struct EncodedBody {
     bytes: Vec<u8>,
     gzip: bool,
+}
+
+struct InFlightCommit {
+    seq: u64,
+    upserts: Arc<BTreeMap<String, Value>>,
+    deletes: Arc<Vec<String>>,
+    encoded: Arc<ws_proto::EncodedWsCommit>,
+}
+
+struct SyncContext {
+    revision: u64,
+    seq: u64,
+    client: String,
+    last_activity: Instant,
+    last_local_change: Option<Instant>,
+    consecutive_resyncs: u32,
+    pending_remote: PendingRemoteChanges,
+    has_unacked_local_changes: bool,
+    in_flight: Option<InFlightCommit>,
+}
+
+enum WsLoopOutcome {
+    Stopped,
+    FallbackToHttp,
 }
 
 #[derive(Default)]
@@ -117,14 +152,18 @@ impl PendingRemoteChanges {
 
     /// Local mutations sent after older buffered remote events supersede them.
     fn supersede_local(&mut self, local: &StrokeChanges) {
+        self.supersede_parts(&local.upserts, &local.deletes);
+    }
+
+    fn supersede_parts(&mut self, upserts: &BTreeMap<String, Value>, deletes: &[String]) {
         if self.is_empty() {
             return;
         }
-        for id in local.upserts.keys() {
+        for id in upserts.keys() {
             self.upserts.remove(id);
             self.deletes.remove(id);
         }
-        for id in &local.deletes {
+        for id in deletes {
             self.upserts.remove(id);
             self.deletes.remove(id);
         }
@@ -238,6 +277,19 @@ async fn encode_json_body<B: Serialize + Send + 'static>(
                 gzip: false,
             }))
         }
+    })
+    .await
+}
+
+async fn encode_ws_commit_async(
+    seq: u64,
+    since: u64,
+    upserts: Arc<BTreeMap<String, Value>>,
+    deletes: Arc<Vec<String>>,
+) -> anyhow::Result<Arc<ws_proto::EncodedWsCommit>> {
+    blocking::unblock(move || {
+        let encoded = ws_proto::encode_commit(seq, since, upserts, deletes)?;
+        Ok(Arc::new(encoded))
     })
     .await
 }
@@ -423,10 +475,38 @@ pub(crate) fn setup_actions(window: &RnAppWindow) {
     }
 }
 
+fn should_fallback_on_ws_not_found(ever_welcomed: bool) -> bool {
+    !ever_welcomed
+}
+
+fn should_mark_unsaved_on_stop(
+    is_error: bool,
+    has_unsent_local_changes: bool,
+    has_canvas_content: bool,
+) -> bool {
+    is_error && (has_unsent_local_changes || has_canvas_content)
+}
+
+fn sync_error_toast_message(
+    error: &dyn std::fmt::Display,
+    has_unsent_local_changes: bool,
+) -> String {
+    if has_unsent_local_changes {
+        format!(
+            "Онлайн-сеанс остановлен: {error}. Вкладка оставлена открытой локально, чтобы вы могли сохранить неотправленные правки; ссылка на комнату скопирована в буфер обмена."
+        )
+    } else {
+        format!(
+            "Онлайн-сеанс остановлен: {error}. Вкладка оставлена открытой локально — вы можете сохранить документ или подключиться заново; ссылка на комнату скопирована в буфер обмена."
+        )
+    }
+}
+
 pub(crate) fn disconnect(canvas: &RnCanvas) {
     let session = canvas.imp().online_session.borrow_mut().take();
-    if let Some(session) = session {
+    if let Some(mut session) = session {
         session.running.set(false);
+        session.live.close_ws();
         canvas.imp().online_pointer_down.set(false);
         canvas.queue_draw();
         let flags = canvas.engine_mut().end_collaboration();
@@ -440,14 +520,17 @@ pub(crate) fn disconnect(canvas: &RnCanvas) {
 /// Used during widget disposal where emitting GTK signals on the canvas is unsafe.
 pub(crate) fn disconnect_on_dispose(canvas: &RnCanvas) {
     let session = canvas.imp().online_session.borrow_mut().take();
-    if let Some(session) = session {
+    if let Some(mut session) = session {
         session.running.set(false);
+        session.live.close_ws();
         let _ = canvas.engine_mut().end_collaboration();
     }
 }
 
 fn is_pointer_actively_drawing(canvas: &RnCanvas) -> bool {
-    if canvas.engine_ref().active_brush().is_some() {return true;}
+    if canvas.engine_ref().active_brush().is_some() {
+        return true;
+    }
     if !canvas.imp().online_pointer_down.get() {
         return false;
     }
@@ -492,6 +575,777 @@ async fn wait_for_root_attached(
         glib::timeout_future(Duration::from_millis(50)).await;
     }
     None
+}
+
+async fn get_attached_canvas(
+    weak_canvas: &glib::WeakRef<RnCanvas>,
+    running: &Rc<Cell<bool>>,
+) -> Option<RnCanvas> {
+    if !running.get() {
+        return None;
+    }
+    let canvas = weak_canvas.upgrade()?;
+    if canvas.root().is_some() {
+        return Some(canvas);
+    }
+    drop(canvas);
+    wait_for_root_attached(weak_canvas, running).await
+}
+
+fn try_apply_pending_remote(
+    canvas: &RnCanvas,
+    state: &Rc<RefCell<CollaborationState>>,
+    ctx: &mut SyncContext,
+    has_local_changes: bool,
+) -> anyhow::Result<bool> {
+    if ctx.pending_remote.is_empty()
+        || is_pointer_actively_drawing(canvas)
+        || is_typewriter_actively_editing(canvas, ctx.last_local_change, has_local_changes)
+    {
+        return Ok(false);
+    }
+    let render_content = canvas.is_mapped();
+    let (flags, skipped) = state.borrow_mut().apply_resilient(
+        &mut canvas.engine_mut(),
+        ctx.pending_remote.take(),
+        render_content,
+    )?;
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            "Skipped invalid remote stroke(s) during online sync"
+        );
+    }
+    canvas.emit_handle_widget_flags(flags);
+    if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
+        if session.live.prune_stale_and_durable(&state.borrow()) {
+            canvas.queue_draw();
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_snapshot_resync(
+    agent: &ureq::Agent,
+    url: &str,
+    weak_canvas: &glib::WeakRef<RnCanvas>,
+    weak_window: &glib::WeakRef<RnAppWindow>,
+    running: &Rc<Cell<bool>>,
+    state: &Rc<RefCell<CollaborationState>>,
+    ctx: &mut SyncContext,
+    sent_upserts: &BTreeMap<String, Value>,
+    sent_deletes: &[String],
+) -> anyhow::Result<bool> {
+    let snapshot: Snapshot = request_with_retry(agent, url, None, running).await?;
+    if snapshot.protocol != 1 {
+        bail!("Несовместимая версия протокола");
+    }
+    while running.get() {
+        let Some(canvas) = wait_for_root_attached(weak_canvas, running).await else {
+            return Ok(false);
+        };
+        if !is_pointer_actively_drawing(&canvas)
+            && !is_typewriter_actively_editing(&canvas, ctx.last_local_change, false)
+        {
+            break;
+        }
+        drop(canvas);
+        glib::timeout_future(Duration::from_millis(50)).await;
+    }
+    if !running.get() {
+        return Ok(false);
+    }
+    let Some(canvas) = wait_for_root_attached(weak_canvas, running).await else {
+        return Ok(false);
+    };
+    let render_content = canvas.is_mapped();
+    let (mut flags, skipped) = {
+        let mut engine = canvas.engine_mut();
+        engine.document = snapshot.document;
+        let (mut flags, skipped) = state.borrow_mut().merge_resync(
+            &mut engine,
+            snapshot.strokes,
+            sent_upserts,
+            sent_deletes,
+            render_content,
+        )?;
+        if render_content {
+            flags |= engine.background_rendering_regenerate();
+        }
+        (flags, skipped)
+    };
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            "Skipped invalid stroke(s) during online room resync"
+        );
+    }
+    flags.resize = true;
+    canvas.emit_handle_widget_flags(flags);
+
+    ctx.in_flight = None;
+    ctx.has_unacked_local_changes = false;
+    ctx.pending_remote.clear();
+    ctx.revision = snapshot.revision;
+    ctx.client = uuid::Uuid::new_v4().to_string();
+    ctx.seq = 0;
+    ctx.last_activity = Instant::now();
+
+    if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
+        session.live.set_client(ctx.client.clone());
+    }
+
+    if let Some(window) = canvas
+        .root()
+        .and_downcast::<RnAppWindow>()
+        .or_else(|| weak_window.upgrade())
+    {
+        window.overlays().dispatch_toast_text(
+            "Состояние комнаты пересинхронизировано",
+            Some(Duration::from_secs(3)),
+        );
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ws_session(
+    agent: &ureq::Agent,
+    url: &str,
+    weak_canvas: &glib::WeakRef<RnCanvas>,
+    weak_window: &glib::WeakRef<RnAppWindow>,
+    running: &Rc<Cell<bool>>,
+    state: &Rc<RefCell<CollaborationState>>,
+    ctx: &mut SyncContext,
+    durable_wake_rx: smol::channel::Receiver<()>,
+) -> anyhow::Result<WsLoopOutcome> {
+    let ws_url = ws_proto::room_http_to_ws_url(url)?;
+    let mut ws_handle: Option<ws_client::WsHandle> = None;
+    let mut ws_rx: Option<smol::channel::Receiver<ws_client::WsInbound>> = None;
+    let mut ws_ready = false;
+    let mut ever_welcomed = false;
+    let mut backoff = WS_RECONNECT_INITIAL;
+    let mut reconnect_at: Option<Instant> = Some(Instant::now());
+    let mut next_live_flush = Instant::now();
+    let mut next_durable_check = Instant::now();
+    let mut next_prune = Instant::now() + WS_PRUNE_INTERVAL;
+    let mut force_durable_check = false;
+
+    let close_ws = |ws_handle: &mut Option<ws_client::WsHandle>,
+                    ws_rx: &mut Option<smol::channel::Receiver<ws_client::WsInbound>>,
+                    ws_ready: &mut bool| {
+        if let Some(h) = ws_handle.take() {
+            h.close();
+        }
+        *ws_rx = None;
+        *ws_ready = false;
+    };
+
+    let outcome: anyhow::Result<WsLoopOutcome> = async {
+        while running.get() {
+            let now = Instant::now();
+
+            // 1. Initiate (re)connect if due.
+            if ws_handle.is_none()
+                && reconnect_at.is_some_and(|at| now >= at)
+            {
+                reconnect_at = None;
+                let (handle, rx) = ws_client::connect(ws_url.clone(), ctx.client.clone(), ctx.revision);
+                if let Some(canvas) = weak_canvas.upgrade() {
+                    if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
+                        session.live.attach_ws(handle.clone());
+                    }
+                }
+                ws_handle = Some(handle);
+                ws_rx = Some(rx);
+            }
+
+            // 2. Periodic 16ms/50ms live frame flush (cursor, tool, ink deltas, laser, activity).
+            if ws_ready && now >= next_live_flush {
+                let Some(canvas) = get_attached_canvas(weak_canvas, running).await else {
+                    return Ok(WsLoopOutcome::Stopped);
+                };
+                let active = if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut()
+                {
+                    session.live.flush_ws(&canvas);
+                    session.live.has_ws_pending() || canvas.has_focus()
+                } else {
+                    false
+                };
+                next_live_flush = Instant::now()
+                    + if active {
+                        WS_LIVE_FLUSH_ACTIVE
+                    } else {
+                        WS_LIVE_FLUSH_IDLE
+                    };
+            }
+
+            // 3. Periodic stale overlay & durable-preview pruning.
+            if now >= next_prune {
+                if let Some(canvas) = weak_canvas.upgrade() {
+                    let redraw = canvas
+                        .imp()
+                        .online_session
+                        .borrow_mut()
+                        .as_mut()
+                        .is_some_and(|s| s.live.prune_stale_and_durable(&state.borrow()));
+                    if redraw {
+                        canvas.queue_draw();
+                    }
+                }
+                next_prune = Instant::now() + WS_PRUNE_INTERVAL;
+            }
+
+            // 4. Check & send local durable changes immediately (1 commit in-flight at a time)
+            //    and flush any deferred remote changes when local pen/typewriter is idle.
+            if force_durable_check || now >= next_durable_check {
+                force_durable_check = false;
+                let Some(canvas) = get_attached_canvas(weak_canvas, running).await else {
+                    return Ok(WsLoopOutcome::Stopped);
+                };
+                let drawing = is_pointer_actively_drawing(&canvas);
+
+                if !drawing && ctx.in_flight.is_none() {
+                    let changes = state.borrow_mut().changes(&canvas.engine_ref())?;
+                    canvas.engine_mut().purge_trashed_strokes();
+
+                    if !changes.is_empty() {
+                        ctx.pending_remote.supersede_local(&changes);
+                        let change_now = Instant::now();
+                        ctx.last_activity = change_now;
+                        ctx.last_local_change = Some(change_now);
+                        ctx.has_unacked_local_changes = true;
+
+                        ctx.seq += 1;
+                        let seq = ctx.seq;
+                        let since = ctx.revision;
+                        let upserts = Arc::new(changes.upserts);
+                        let deletes = Arc::new(changes.deletes);
+                        drop(canvas);
+
+                        let encoded =
+                            encode_ws_commit_async(seq, since, upserts.clone(), deletes.clone())
+                                .await?;
+                        if !running.get() {
+                            return Ok(WsLoopOutcome::Stopped);
+                        }
+                        if ws_ready {
+                            if let Some(handle) = &ws_handle {
+                                handle.send_commit(encoded.clone());
+                            }
+                        }
+                        ctx.in_flight = Some(InFlightCommit {
+                            seq,
+                            upserts,
+                            deletes,
+                            encoded,
+                        });
+
+                        if let Some(canvas) = get_attached_canvas(weak_canvas, running).await {
+                            try_apply_pending_remote(&canvas, state, ctx, true)?;
+                            let focused = canvas.has_focus();
+                            next_durable_check = Instant::now()
+                                + if focused || ctx.last_activity.elapsed() < IDLE_THRESHOLD {
+                                    WS_DURABLE_CHECK_FOCUSED
+                                } else {
+                                    WS_DURABLE_CHECK_IDLE
+                                };
+                        }
+                        continue;
+                    }
+                }
+
+                try_apply_pending_remote(&canvas, state, ctx, false)?;
+                let focused = canvas.has_focus();
+                drop(canvas);
+                next_durable_check = Instant::now()
+                    + if !ctx.pending_remote.is_empty() {
+                        WS_LIVE_FLUSH_ACTIVE
+                    } else if focused || ctx.last_activity.elapsed() < IDLE_THRESHOLD {
+                        WS_DURABLE_CHECK_FOCUSED
+                    } else {
+                        WS_DURABLE_CHECK_IDLE
+                    };
+            }
+
+            // 5. Compute next timer deadline without starvation.
+            let now = Instant::now();
+            let mut wake_at = next_durable_check.min(next_prune);
+            if ws_ready {
+                wake_at = wake_at.min(next_live_flush);
+            }
+            if let Some(at) = reconnect_at {
+                wake_at = wake_at.min(at);
+            }
+            let wait = wake_at.saturating_duration_since(now);
+            if wait.is_zero() {
+                continue;
+            }
+
+            // 6. Wait reactively for WS inbound, durable wakeup, or next deadline.
+            let first_msg: Option<Result<ws_client::WsInbound, smol::channel::RecvError>> =
+                if let Some(rx) = &ws_rx {
+                    select_biased! {
+                        msg = rx.recv().fuse() => Some(msg),
+                        wake = durable_wake_rx.recv().fuse() => {
+                            if wake.is_ok() {
+                                force_durable_check = true;
+                            }
+                            None
+                        }
+                        _ = glib::timeout_future(wait).fuse() => None,
+                    }
+                } else {
+                    select_biased! {
+                        wake = durable_wake_rx.recv().fuse() => {
+                            if wake.is_ok() {
+                                force_durable_check = true;
+                            }
+                            None
+                        }
+                        _ = glib::timeout_future(wait).fuse() => None,
+                    }
+                };
+
+            if !running.get() {
+                return Ok(WsLoopOutcome::Stopped);
+            }
+
+            let Some(first_msg) = first_msg else {
+                continue;
+            };
+
+            // Collect a small batch of already-queued inbound messages to coalesce redraws.
+            let mut batch = Vec::with_capacity(16);
+            match first_msg {
+                Ok(m) => batch.push(m),
+                Err(_) => batch.push(ws_client::WsInbound::Disconnected(
+                    "Канал WebSocket закрыт".to_owned(),
+                )),
+            }
+            if let Some(rx) = &ws_rx {
+                while batch.len() < 64 {
+                    match rx.try_recv() {
+                        Ok(m) => batch.push(m),
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            let mut need_title_refresh = false;
+            let mut need_redraw = false;
+            let mut need_resync = false;
+            let mut need_reconnect = false;
+            let mut fatal_error: Option<anyhow::Error> = None;
+
+            for msg in batch {
+                match msg {
+                    ws_client::WsInbound::Connected => {}
+                    ws_client::WsInbound::RoomNotFound => {
+                        if should_fallback_on_ws_not_found(ever_welcomed) {
+                            tracing::info!(
+                                "WebSocket endpoint returned HTTP 404 before initial welcome; falling back to HTTP sync"
+                            );
+                            close_ws(&mut ws_handle, &mut ws_rx, &mut ws_ready);
+                            return Ok(WsLoopOutcome::FallbackToHttp);
+                        }
+                        fatal_error = Some(anyhow!(
+                            "Комната не найдена или срок её жизни истёк (HTTP 404)"
+                        ));
+                        break;
+                    }
+                    ws_client::WsInbound::FallbackToHttp => {
+                        close_ws(&mut ws_handle, &mut ws_rx, &mut ws_ready);
+                        return Ok(WsLoopOutcome::FallbackToHttp);
+                    }
+                    ws_client::WsInbound::Disconnected(reason) => {
+                        tracing::debug!("WebSocket disconnected: {reason}");
+                        need_reconnect = true;
+                        break;
+                    }
+                    ws_client::WsInbound::Live(peer_id, frame) => {
+                        if let Some(canvas) = weak_canvas.upgrade() {
+                            if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut()
+                            {
+                                need_redraw |=
+                                    session.live.on_ws_live_frame(peer_id, frame, &state.borrow());
+                            }
+                        }
+                    }
+                    ws_client::WsInbound::Control(ctrl) => match ctrl {
+                        ws_proto::ServerControl::Welcome {
+                            revision: welcome_rev,
+                            resync,
+                            peers,
+                            events,
+                            ..
+                        } => {
+                            ever_welcomed = true;
+                            if resync {
+                                need_resync = true;
+                                break;
+                            }
+                            ws_ready = true;
+                            backoff = WS_RECONNECT_INITIAL;
+                            ctx.consecutive_resyncs = 0;
+
+                            if let Some(canvas) = weak_canvas.upgrade() {
+                                if let Some(session) =
+                                    canvas.imp().online_session.borrow_mut().as_mut()
+                                {
+                                    let (header, redraw) = session.live.on_ws_peers(peers, true);
+                                    session.live.on_ws_welcome_ready();
+                                    need_title_refresh |= header;
+                                    need_redraw |= redraw;
+                                }
+                            }
+
+                            let has_foreign = events
+                                .iter()
+                                .any(|ev| ev.client.as_deref() != Some(ctx.client.as_str()));
+                            if has_foreign {
+                                ctx.last_activity = Instant::now();
+                                ctx.pending_remote.push_events(events);
+                                if let Some(in_flight) = &ctx.in_flight {
+                                    ctx.pending_remote
+                                        .supersede_parts(&in_flight.upserts, &in_flight.deletes);
+                                }
+                            }
+                            ctx.revision = ctx.revision.max(welcome_rev);
+
+                            // Idempotently resend any unacked commit with its original seq/since.
+                            if let Some(in_flight) = &ctx.in_flight
+                                && let Some(handle) = &ws_handle
+                            {
+                                handle.send_commit(in_flight.encoded.clone());
+                            }
+                            next_live_flush = Instant::now();
+                        }
+                        ws_proto::ServerControl::Peers { peers } => {
+                            if let Some(canvas) = weak_canvas.upgrade() {
+                                if let Some(session) =
+                                    canvas.imp().online_session.borrow_mut().as_mut()
+                                {
+                                    let (header, redraw) = session.live.on_ws_peers(peers, false);
+                                    need_title_refresh |= header;
+                                    need_redraw |= redraw;
+                                }
+                            }
+                        }
+                        ws_proto::ServerControl::Durable {
+                            revision: new_rev,
+                            events,
+                        } => {
+                            let has_foreign = events
+                                .iter()
+                                .any(|ev| ev.client.as_deref() != Some(ctx.client.as_str()));
+                            if has_foreign {
+                                ctx.last_activity = Instant::now();
+                                ctx.pending_remote.push_events(events);
+                                if let Some(in_flight) = &ctx.in_flight {
+                                    ctx.pending_remote
+                                        .supersede_parts(&in_flight.upserts, &in_flight.deletes);
+                                }
+                            }
+                            ctx.revision = ctx.revision.max(new_rev);
+                        }
+                        ws_proto::ServerControl::Ack {
+                            seq: ack_seq,
+                            revision: new_rev,
+                            events,
+                        } => {
+                            if ctx.in_flight.as_ref().is_some_and(|f| f.seq == ack_seq) {
+                                ctx.in_flight = None;
+                                ctx.has_unacked_local_changes = false;
+                                ctx.consecutive_resyncs = 0;
+                                force_durable_check = true;
+                            }
+                            if new_rev > ctx.revision {
+                                let has_foreign = events
+                                    .iter()
+                                    .any(|ev| ev.client.as_deref() != Some(ctx.client.as_str()));
+                                if has_foreign {
+                                    ctx.last_activity = Instant::now();
+                                    ctx.pending_remote.push_events(events);
+                                }
+                                ctx.revision = new_rev;
+                            }
+                        }
+                        ws_proto::ServerControl::Error {
+                            seq,
+                            status,
+                            message,
+                        } => {
+                            tracing::warn!(
+                                ?seq,
+                                status,
+                                %message,
+                                "Online WebSocket server returned error"
+                            );
+                            match status {
+                                404 => {
+                                    fatal_error = Some(anyhow!(
+                                        "Комната не найдена или срок её жизни истёк (HTTP 404)"
+                                    ));
+                                    break;
+                                }
+                                413 => {
+                                    fatal_error = Some(anyhow!(
+                                        "Превышен максимальный размер комнаты на сервере (HTTP 413)"
+                                    ));
+                                    break;
+                                }
+                                409 => {
+                                    need_resync = true;
+                                    break;
+                                }
+                                408 | 429 | 500 | 502 | 503 | 504 => {
+                                    need_reconnect = true;
+                                    break;
+                                }
+                                _ => {
+                                    let detail = if message.is_empty() {
+                                        format!("Сервер вернул HTTP {status}")
+                                    } else {
+                                        format!("Сервер вернул ошибку {status}: {message}")
+                                    };
+                                    fatal_error = Some(anyhow!(detail));
+                                    break;
+                                }
+                            }
+                        }
+                        ws_proto::ServerControl::Pong => {}
+                    },
+                }
+            }
+
+            if let Some(err) = fatal_error {
+                return Err(err);
+            }
+
+            if need_resync {
+                close_ws(&mut ws_handle, &mut ws_rx, &mut ws_ready);
+                if ctx.consecutive_resyncs >= MAX_CONSECUTIVE_RESYNCS {
+                    bail!(
+                        "Состояние комнаты устарело или конфликт последовательности (HTTP 409)"
+                    );
+                }
+                ctx.consecutive_resyncs += 1;
+                let (sent_upserts, sent_deletes) = match &ctx.in_flight {
+                    Some(f) => (f.upserts.clone(), f.deletes.clone()),
+                    None => (Arc::new(BTreeMap::new()), Arc::new(Vec::new())),
+                };
+                if !perform_snapshot_resync(
+                    agent,
+                    url,
+                    weak_canvas,
+                    weak_window,
+                    running,
+                    state,
+                    ctx,
+                    sent_upserts.as_ref(),
+                    sent_deletes.as_slice(),
+                )
+                .await?
+                {
+                    return Ok(WsLoopOutcome::Stopped);
+                }
+                reconnect_at = Some(Instant::now());
+                continue;
+            }
+
+            if need_reconnect {
+                close_ws(&mut ws_handle, &mut ws_rx, &mut ws_ready);
+                if let Some(canvas) = weak_canvas.upgrade() {
+                    let (header, redraw) = canvas
+                        .imp()
+                        .online_session
+                        .borrow_mut()
+                        .as_mut()
+                        .map_or((false, false), |s| s.live.detach_ws(true));
+                    if header {
+                        live::refresh_title(&canvas);
+                    }
+                    if redraw {
+                        canvas.queue_draw();
+                    }
+                }
+                reconnect_at = Some(Instant::now() + backoff);
+                backoff = (backoff * 2).min(WS_RECONNECT_MAX);
+                continue;
+            }
+
+            if let Some(canvas) = weak_canvas.upgrade() {
+                if !ctx.pending_remote.is_empty() && canvas.root().is_some() {
+                    try_apply_pending_remote(&canvas, state, ctx, false)?;
+                }
+                if need_title_refresh {
+                    live::refresh_title(&canvas);
+                }
+                if need_redraw {
+                    canvas.queue_draw();
+                }
+            }
+        }
+        Ok(WsLoopOutcome::Stopped)
+    }
+    .await;
+
+    close_ws(&mut ws_handle, &mut ws_rx, &mut ws_ready);
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_http_session(
+    agent: &ureq::Agent,
+    url: &str,
+    weak_canvas: &glib::WeakRef<RnCanvas>,
+    weak_window: &glib::WeakRef<RnAppWindow>,
+    running: &Rc<Cell<bool>>,
+    state: &Rc<RefCell<CollaborationState>>,
+    ctx: &mut SyncContext,
+) -> anyhow::Result<()> {
+    let events_url = format!("{url}/events");
+    while running.get() {
+        // Wait for any active local pen gesture to finish before capturing changes
+        // so partial preview-style strokes are not broadcast mid-gesture.
+        while running.get() {
+            let Some(canvas) = wait_for_root_attached(weak_canvas, running).await else {
+                return Ok(());
+            };
+            if !is_pointer_actively_drawing(&canvas) {
+                break;
+            }
+            drop(canvas);
+            glib::timeout_future(Duration::from_millis(16)).await;
+        }
+        if !running.get() {
+            break;
+        }
+        let Some(canvas) = wait_for_root_attached(weak_canvas, running).await else {
+            break;
+        };
+
+        let (sent_upserts, sent_deletes, has_local_changes) =
+            if let Some(in_flight) = ctx.in_flight.take() {
+                // Preserve any uncommitted batch handed off from WS fallback.
+                (in_flight.upserts, in_flight.deletes, true)
+            } else {
+                let changes = state.borrow_mut().changes(&canvas.engine_ref())?;
+                canvas.engine_mut().purge_trashed_strokes();
+
+                let has_local = !changes.is_empty();
+                if has_local {
+                    ctx.pending_remote.supersede_local(&changes);
+                    let now = Instant::now();
+                    ctx.last_activity = now;
+                    ctx.last_local_change = Some(now);
+                    ctx.has_unacked_local_changes = true;
+                }
+                (Arc::new(changes.upserts), Arc::new(changes.deletes), has_local)
+            };
+
+        try_apply_pending_remote(&canvas, state, ctx, has_local_changes)?;
+        drop(canvas);
+
+        let wait = if has_local_changes {
+            0.0
+        } else if !ctx.pending_remote.is_empty() || ctx.last_activity.elapsed() < IDLE_THRESHOLD {
+            ACTIVE_POLL_WAIT_SECS
+        } else {
+            IDLE_POLL_WAIT_SECS
+        };
+
+        ctx.seq += 1;
+        let body = encode_json_body(ExchangeRequest {
+            client: ctx.client.clone(),
+            seq: ctx.seq,
+            since: ctx.revision,
+            wait,
+            upserts: sent_upserts.clone(),
+            deletes: sent_deletes.clone(),
+        })
+        .await?;
+        if !running.get() {
+            break;
+        }
+
+        let req_started = Instant::now();
+        let reply: Exchange =
+            match request_with_retry(agent, &events_url, Some(body), running).await {
+                Ok(reply) => {
+                    ctx.consecutive_resyncs = 0;
+                    ctx.has_unacked_local_changes = false;
+                    reply
+                }
+                Err(err)
+                    if err.status == Some(409)
+                        && running.get()
+                        && ctx.consecutive_resyncs < MAX_CONSECUTIVE_RESYNCS =>
+                {
+                    ctx.consecutive_resyncs += 1;
+                    if !perform_snapshot_resync(
+                        agent,
+                        url,
+                        weak_canvas,
+                        weak_window,
+                        running,
+                        state,
+                        ctx,
+                        sent_upserts.as_ref(),
+                        sent_deletes.as_slice(),
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+
+        // Never mutate the store in the middle of a local pen gesture.
+        while running.get() {
+            let Some(canvas) = wait_for_root_attached(weak_canvas, running).await else {
+                return Ok(());
+            };
+            if !is_pointer_actively_drawing(&canvas) {
+                break;
+            }
+            drop(canvas);
+            glib::timeout_future(Duration::from_millis(16)).await;
+        }
+        if !running.get() {
+            break;
+        }
+        let Some(canvas) = wait_for_root_attached(weak_canvas, running).await else {
+            break;
+        };
+
+        let has_foreign = reply
+            .events
+            .iter()
+            .any(|event| event.client.as_deref() != Some(ctx.client.as_str()));
+        if has_foreign {
+            ctx.last_activity = Instant::now();
+            ctx.pending_remote.push_events(reply.events);
+        }
+
+        try_apply_pending_remote(&canvas, state, ctx, has_local_changes)?;
+        ctx.revision = reply.revision;
+        drop(canvas);
+
+        // Guard against tight-spinning if an older server ignores `wait` and returns
+        // empty responses immediately.
+        if !has_local_changes
+            && !has_foreign
+            && req_started.elapsed() < Duration::from_millis(50)
+        {
+            glib::timeout_future(Duration::from_millis(50)).await;
+        }
+    }
+    Ok(())
 }
 
 async fn connect_dialog(window: &RnAppWindow) {
@@ -626,15 +1480,17 @@ async fn start(
     let running = Rc::new(Cell::new(true));
     let state = Rc::new(RefCell::new(state));
     let client = uuid::Uuid::new_v4().to_string();
+    let (durable_wake_tx, durable_wake_rx) = smol::channel::bounded(1);
     let collab_flags = canvas.engine_mut().begin_collaboration();
     window.handle_widget_flags(collab_flags, &canvas);
+    let mut live_state = live::Live::default();
+    live_state.init_ws(client.clone(), durable_wake_tx);
     canvas.imp().online_session.replace(Some(OnlineSession {
         running: running.clone(),
         url: url.clone(),
-        live: live::Live::default(),
+        live: live_state,
         state: state.clone(),
     }));
-    live::start(&canvas, &url, client.clone(), running.clone());
     canvas.set_empty(false);
     canvas.set_unsaved_changes(false);
     window.clipboard().set_text(&url);
@@ -652,249 +1508,56 @@ async fn start(
     let weak_canvas = canvas.downgrade();
     let weak_window = window.downgrade();
     glib::spawn_future_local(async move {
-        let mut revision = revision;
-        let mut seq = 0u64;
-        let mut client = client;
-        let mut last_activity = Instant::now();
-        let mut last_local_change: Option<Instant> = None;
-        let mut consecutive_resyncs = 0u32;
-        let mut pending_remote = PendingRemoteChanges::default();
-        let mut has_unacked_local_changes = false;
-        let events_url = format!("{url}/events");
+        let mut ctx = SyncContext {
+            revision,
+            seq: 0,
+            client,
+            last_activity: Instant::now(),
+            last_local_change: None,
+            consecutive_resyncs: 0,
+            pending_remote: PendingRemoteChanges::default(),
+            has_unacked_local_changes: false,
+            in_flight: None,
+        };
+
         let result: anyhow::Result<()> = async {
-            while running.get() {
-                // Wait for any active local pen gesture to finish before capturing changes
-                // so partial preview-style strokes are not broadcast mid-gesture.
-                while running.get() {
-                    let Some(canvas) = wait_for_root_attached(&weak_canvas, &running).await else {
+            match run_ws_session(
+                &agent,
+                &url,
+                &weak_canvas,
+                &weak_window,
+                &running,
+                &state,
+                &mut ctx,
+                durable_wake_rx,
+            )
+            .await?
+            {
+                WsLoopOutcome::Stopped => Ok(()),
+                WsLoopOutcome::FallbackToHttp => {
+                    if !running.get() {
                         return Ok(());
-                    };
-                    if !is_pointer_actively_drawing(&canvas) {
-                        break;
                     }
-                    drop(canvas);
-                    glib::timeout_future(Duration::from_millis(16)).await;
-                }
-                if !running.get() {
-                    break;
-                }
-                let Some(canvas) = wait_for_root_attached(&weak_canvas, &running).await else {
-                    break;
-                };
-
-                let changes = state.borrow_mut().changes(&canvas.engine_ref())?;
-                canvas.engine_mut().purge_trashed_strokes();
-
-                let has_local_changes = !changes.is_empty();
-                if has_local_changes {
-                    pending_remote.supersede_local(&changes);
-                    let now = Instant::now();
-                    last_activity = now;
-                    last_local_change = Some(now);
-                    has_unacked_local_changes = true;
-                }
-
-                // Flush previously deferred remote changes once Typewriter is no longer actively typing.
-                if !pending_remote.is_empty()
-                    && !is_typewriter_actively_editing(
-                        &canvas,
-                        last_local_change,
-                        has_local_changes,
-                    )
-                {
-                    let render_content = canvas.is_mapped();
-                    let (flags, skipped) = state.borrow_mut().apply_resilient(
-                        &mut canvas.engine_mut(),
-                        pending_remote.take(),
-                        render_content,
-                    )?;
-                    if skipped > 0 {
-                        tracing::warn!(
-                            skipped,
-                            "Skipped invalid remote stroke(s) during online sync"
+                    if let Some(canvas) = weak_canvas.upgrade() {
+                        live::start_http_fallback(
+                            &canvas,
+                            &url,
+                            ctx.client.clone(),
+                            running.clone(),
                         );
                     }
-                    canvas.emit_handle_widget_flags(flags);
-                }
-                drop(canvas);
-
-                let sent_upserts = Arc::new(changes.upserts);
-                let sent_deletes = Arc::new(changes.deletes);
-
-                let wait = if has_local_changes {
-                    0.0
-                } else if !pending_remote.is_empty() || last_activity.elapsed() < IDLE_THRESHOLD {
-                    ACTIVE_POLL_WAIT_SECS
-                } else {
-                    IDLE_POLL_WAIT_SECS
-                };
-
-                seq += 1;
-                let body = encode_json_body(ExchangeRequest {
-                    client: client.clone(),
-                    seq,
-                    since: revision,
-                    wait,
-                    upserts: sent_upserts.clone(),
-                    deletes: sent_deletes.clone(),
-                })
-                .await?;
-                if !running.get() {
-                    break;
-                }
-
-                let req_started = Instant::now();
-                let reply: Exchange =
-                    match request_with_retry(&agent, &events_url, Some(body), &running).await {
-                        Ok(reply) => {
-                            consecutive_resyncs = 0;
-                            has_unacked_local_changes = false;
-                            reply
-                        }
-                        Err(err)
-                            if err.status == Some(409)
-                                && running.get()
-                                && consecutive_resyncs < MAX_CONSECUTIVE_RESYNCS =>
-                        {
-                            consecutive_resyncs += 1;
-                            let snapshot: Snapshot =
-                                request_with_retry(&agent, &url, None, &running).await?;
-                            if snapshot.protocol != 1 {
-                                bail!("Несовместимая версия протокола");
-                            }
-                            while running.get() {
-                                let Some(canvas) =
-                                    wait_for_root_attached(&weak_canvas, &running).await
-                                else {
-                                    return Ok(());
-                                };
-                                if !is_pointer_actively_drawing(&canvas)
-                                    && !is_typewriter_actively_editing(
-                                        &canvas,
-                                        last_local_change,
-                                        false,
-                                    )
-                                {
-                                    break;
-                                }
-                                drop(canvas);
-                                glib::timeout_future(Duration::from_millis(50)).await;
-                            }
-                            if !running.get() {
-                                break;
-                            }
-                            let Some(canvas) = wait_for_root_attached(&weak_canvas, &running).await
-                            else {
-                                break;
-                            };
-                            let render_content = canvas.is_mapped();
-                            let (mut flags, skipped) = {
-                                let mut engine = canvas.engine_mut();
-                                engine.document = snapshot.document;
-                                let (mut flags, skipped) = state.borrow_mut().merge_resync(
-                                    &mut engine,
-                                    snapshot.strokes,
-                                    sent_upserts.as_ref(),
-                                    sent_deletes.as_slice(),
-                                    render_content,
-                                )?;
-                                if render_content {
-                                    flags |= engine.background_rendering_regenerate();
-                                }
-                                (flags, skipped)
-                            };
-                            if skipped > 0 {
-                                tracing::warn!(
-                                    skipped,
-                                    "Skipped invalid stroke(s) during online room resync"
-                                );
-                            }
-                            flags.resize = true;
-                            canvas.emit_handle_widget_flags(flags);
-
-                            has_unacked_local_changes = false;
-                            pending_remote.clear();
-                            revision = snapshot.revision;
-                            client = uuid::Uuid::new_v4().to_string();
-                            seq = 0;
-                            last_activity = Instant::now();
-
-                            if let Some(window) = canvas
-                                .root()
-                                .and_downcast::<RnAppWindow>()
-                                .or_else(|| weak_window.upgrade())
-                            {
-                                window.overlays().dispatch_toast_text(
-                                    "Состояние комнаты пересинхронизировано",
-                                    Some(Duration::from_secs(3)),
-                                );
-                            }
-                            continue;
-                        }
-                        Err(err) => return Err(err.into()),
-                    };
-
-                // Never mutate the store in the middle of a local pen gesture.
-                while running.get() {
-                    let Some(canvas) = wait_for_root_attached(&weak_canvas, &running).await else {
-                        return Ok(());
-                    };
-                    if !is_pointer_actively_drawing(&canvas) {
-                        break;
-                    }
-                    drop(canvas);
-                    glib::timeout_future(Duration::from_millis(16)).await;
-                }
-                if !running.get() {
-                    break;
-                }
-                let Some(canvas) = wait_for_root_attached(&weak_canvas, &running).await else {
-                    break;
-                };
-
-                let has_foreign = reply
-                    .events
-                    .iter()
-                    .any(|event| event.client.as_deref() != Some(client.as_str()));
-                if has_foreign {
-                    last_activity = Instant::now();
-                    pending_remote.push_events(reply.events);
-                }
-
-                if !pending_remote.is_empty()
-                    && !is_typewriter_actively_editing(
-                        &canvas,
-                        last_local_change,
-                        has_local_changes,
+                    run_http_session(
+                        &agent,
+                        &url,
+                        &weak_canvas,
+                        &weak_window,
+                        &running,
+                        &state,
+                        &mut ctx,
                     )
-                {
-                    let render_content = canvas.is_mapped();
-                    let (flags, skipped) = state.borrow_mut().apply_resilient(
-                        &mut canvas.engine_mut(),
-                        pending_remote.take(),
-                        render_content,
-                    )?;
-                    if skipped > 0 {
-                        tracing::warn!(
-                            skipped,
-                            "Skipped invalid remote stroke(s) during online sync"
-                        );
-                    }
-                    canvas.emit_handle_widget_flags(flags);
-                }
-                revision = reply.revision;
-                drop(canvas);
-
-                // Guard against tight-spinning if an older server ignores `wait` and returns
-                // empty responses immediately.
-                if !has_local_changes
-                    && !has_foreign
-                    && req_started.elapsed() < Duration::from_millis(50)
-                {
-                    glib::timeout_future(Duration::from_millis(50)).await;
+                    .await
                 }
             }
-            Ok(())
         }
         .await;
 
@@ -904,12 +1567,11 @@ async fn start(
                 .as_ref()
                 .and_then(|c| c.root().and_downcast::<RnAppWindow>());
             let current_window = attached_window.clone().or_else(|| weak_window.upgrade());
-            let mut closed_or_cleared = false;
-            let mut kept_for_unsent_changes = false;
+            let mut has_unsent_local_changes = false;
 
             if let Some(canvas) = canvas {
-                let has_unsent_local_changes = result.is_err()
-                    && (has_unacked_local_changes
+                has_unsent_local_changes = result.is_err()
+                    && (ctx.has_unacked_local_changes
                         || canvas.engine_ref().active_brush().is_some()
                         || state
                             .borrow_mut()
@@ -918,52 +1580,26 @@ async fn start(
                             .unwrap_or(true));
                 disconnect(&canvas);
 
-                if attached_window.is_none() {
-                    // Tab was detached/closed and did not re-attach to any window.
-                } else if has_unsent_local_changes {
+                if attached_window.is_some()
+                    && should_mark_unsaved_on_stop(
+                        result.is_err(),
+                        has_unsent_local_changes,
+                        !canvas.empty(),
+                    )
+                {
+                    // Never auto-close or auto-clear the tab on sync error: the server may not
+                    // have persisted the latest room state (crash, `--state-dir none`, 404, disk
+                    // error). Keep the live canvas open locally and warn before closing.
                     canvas.set_unsaved_changes(true);
-                    kept_for_unsent_changes = true;
-                } else if canvas.output_file().is_none() {
-                    // Do not turn a dropped online room into an unsaved local copy
-                    // when all local edits were already synced to the server.
-                    canvas.set_unsaved_changes(false);
-                    if let Some(window) = &attached_window {
-                        if window.n_tabs_open() > 1 {
-                            if let Some(page) = window.tabs_snapshot().into_iter().find(|p| {
-                                p.child()
-                                    .downcast_ref::<crate::RnCanvasWrapper>()
-                                    .is_some_and(|w| w.canvas() == canvas)
-                            }) {
-                                window.close_tab_request(&page);
-                                closed_or_cleared = true;
-                            }
-                        } else {
-                            let clear_flags = canvas.engine_mut().clear();
-                            window.handle_widget_flags(clear_flags, &canvas);
-                            canvas.set_empty(true);
-                            canvas.set_unsaved_changes(false);
-                            closed_or_cleared = true;
-                        }
-                    }
                 }
             }
             if let Some(window) = current_window {
                 window.refresh_ui();
+            }
+            if let Some(window) = attached_window {
                 if let Err(error) = result {
                     window.clipboard().set_text(&url);
-                    let message = if kept_for_unsent_changes {
-                        format!(
-                            "Онлайн-сеанс остановлен: {error}. Вкладка оставлена открытой, чтобы сохранить неотправленные локальные правки."
-                        )
-                    } else if closed_or_cleared {
-                        format!(
-                            "Онлайн-сеанс остановлен: {error}. Состояние комнаты автосохранено на сервере; ссылка скопирована для повторного входа."
-                        )
-                    } else {
-                        format!(
-                            "Онлайн-сеанс остановлен: {error}. Локальный файл вкладки не затронут; состояние комнаты автосохранено на сервере."
-                        )
-                    };
+                    let message = sync_error_toast_message(&error, has_unsent_local_changes);
                     window.overlays().dispatch_toast_error(&message);
                 }
             }
@@ -974,7 +1610,10 @@ async fn start(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_url;
+    use super::{
+        should_fallback_on_ws_not_found, should_mark_unsaved_on_stop, sync_error_toast_message,
+        validate_url,
+    };
 
     #[test]
     fn server_urls_are_normalized() {
@@ -1027,5 +1666,46 @@ mod tests {
             .unwrap(),
             "https://example.org/rnote/rooms/abcdefghijklmnopqrstuvwxyz0123456789"
         );
+    }
+
+    #[test]
+    fn unsaved_flag_on_sync_stop_protects_live_canvas() {
+        // Sync error with synced strokes (no unsent edits) must still mark unsaved so closing
+        // the tab warns the user instead of discarding the live RAM copy.
+        assert!(should_mark_unsaved_on_stop(true, false, true));
+        // Sync error with unsent local edits must always mark unsaved.
+        assert!(should_mark_unsaved_on_stop(true, true, false));
+        assert!(should_mark_unsaved_on_stop(true, true, true));
+        // Empty canvas with no unsent edits on error does not need an unsaved warning.
+        assert!(!should_mark_unsaved_on_stop(true, false, false));
+        // Clean / non-error stop never marks unsaved.
+        assert!(!should_mark_unsaved_on_stop(false, false, true));
+        assert!(!should_mark_unsaved_on_stop(false, true, true));
+    }
+
+    #[test]
+    fn sync_error_toast_is_honest_and_distinguishes_unsent_edits() {
+        let err = "HTTP 404";
+        let unsent_msg = sync_error_toast_message(&err, true);
+        let synced_msg = sync_error_toast_message(&err, false);
+
+        assert_ne!(unsent_msg, synced_msg);
+        for msg in [&unsent_msg, &synced_msg] {
+            assert!(msg.contains(err), "{msg}");
+            assert!(msg.contains("Вкладка оставлена открытой"), "{msg}");
+            assert!(msg.contains("скопирована"), "{msg}");
+            assert!(
+                !msg.contains("автосохранено на сервере"),
+                "must not claim server persisted state: {msg}"
+            );
+        }
+        assert!(unsent_msg.contains("неотправленные"), "{unsent_msg}");
+        assert!(!synced_msg.contains("неотправленные"), "{synced_msg}");
+    }
+
+    #[test]
+    fn initial_ws_404_falls_back_to_http_but_post_welcome_404_is_fatal() {
+        assert!(should_fallback_on_ws_not_found(false));
+        assert!(!should_fallback_on_ws_not_found(true));
     }
 }

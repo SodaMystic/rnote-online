@@ -56,6 +56,8 @@ rnote_ui_sources = files(
     'collaboration/live/input.rs',
     'collaboration/live/render.rs',
     'collaboration/live/tests.rs',
+    'collaboration/ws_client.rs',
+    'collaboration/ws_proto.rs',
     'canvaswrapper.rs',
     'colorpicker/colorpad.rs',
     'colorpicker/colorsetter.rs',
