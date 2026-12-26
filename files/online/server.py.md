@@ -7,6 +7,11 @@
 - Хранение штрихов комнаты в предсериализованных `bytes` (`Room.stroke_raw`) + кэш plain/gzip снапшотов.
 - Идемпотентные ретраи клиентов (`ClientRecord.payload_hash`), защита от рассинхронизации (`seq`, `since`, `409 Conflict`).
 - Автосохранение комнат на диск (атомарная запись через `.tmp` + `fsync` + `os.replace`, права `0o600` / `0o700`) и загрузка при старте.
+- **[Вариант 2 / H4 — ДОБАВЛЕНО]** Content-Addressed Blob API (`PUT`/`HEAD`/`GET /rooms/{room}/blobs/{sha256}`):
+  - отдельные лимиты: `MAX_BLOB_BYTES = 16 MiB`, `MAX_ROOM_BLOBS_BYTES = 128 MiB`, `MAX_ROOM_BLOBS = 512` (независимо от `MAX_STATE_BYTES = 24 MiB`);
+  - проверка 64-hex SHA-256, ограниченный потоковый приём, проверка PNG/JPEG magic bytes, дедупликация (`200`, `duplicate: True`), `Content-Type` вычисляется по magic bytes, ответы без gzip;
+  - сохранение на диск в `<state_dir>/<token>.blobs/<sha256>` (атомарно, права `0o700`/`0o600`), загрузка при старте, удаление при истечении комнаты под `room.blob_lock`;
+  - проверка опционального `bitmapimage.image.blob` в `validate_strokes`.
 - **[Вариант B — ДОБАВЛЕНО]** Единый WebSocket-транспорт (`GET /rooms/{room}/ws`, см. `online/ws.py.md`):
   - добавлено поле `Room.ws: WsRoom` и маршрут `/rooms/{room}/ws`;
   - выделен общий `apply_durable_commit(...)` для HTTP `/events` и WS `commit` с одновременной рассылкой `durable`-push по WS и пробуждением HTTP long-poll (`room.notify`);
@@ -41,6 +46,7 @@
 - *2026-12-26 (C3):* Внедрён `load_json_strict` (`parse_constant` + `parse_float`), `allow_nan=False` во всех `json.dumps`, валидация `math.isfinite` для `wait` и `updated_at`.
 - *2026-12-26 (C4):* Усилена защита от zip-bomb: `getall("Content-Encoding")`, потоковое чтение тела в `read_json_body`, шаг распаковки 256 KiB и проверка `dec.eof` до `dec.flush()` в `decompress_gzip_limited`.
 - *2026-12-26 (Вариант B):* Подключён `GET /rooms/{room}/ws`, выделен общий `apply_durable_commit(...)` с взаимной доставкой HTTP ↔ WS и предсжатым fan-out, закрытие WS-сокетов в `cleanup`.
+- *2026-12-27 (Вариант 2 / H4):* Реализован Content-Addressed Blob API (`PUT`/`HEAD`/`GET /rooms/{room}/blobs/{sha256}`) с лимитами 16/128 MiB, дедупликацией, сохранением на диск в `{token}.blobs/` и очисткой при истечении комнаты; 10 тестов в `online/test_blobs.py`.
 
 ## Что осталось исправить
 - [ ] **H5:** Перевести `room.events` на предсериализованные байты + кэширование fan-out ответов; добавить rate-limit на `POST /rooms`; оптимизировать autosave.

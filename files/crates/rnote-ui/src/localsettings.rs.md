@@ -1,0 +1,20 @@
+# `crates/rnote-ui/src/localsettings.rs`
+
+## Описание
+Локальное JSON-хранилище пользовательских настроек клиента (`~/.config/rnote-online/settings.json` с учётом `XDG_CONFIG_HOME`). Используется как автоматический fallback, когда скомпилированная схема GSettings (`com.github.flxzt.rnote.Devel`) не установлена (например, при прямом запуске `target/debug/rnote` без `meson`), а также хранит клиентский адрес последнего онлайн-сервера (`online_server_url`, без секретных токенов комнат).
+
+## Что уже реализовано
+- Атомарная запись через `settings.json.tmp` → `rename`.
+- Полный охват настроек: окно (`window_width`, `window_height`, `is_maximized`, `sidebar_show`, `color_scheme`), общие настройки (`autosave`, `autosave_interval_secs`, `righthanded`, `block_pinch_zoom`, `touch_drawing`, `respect_borders`, `show_scrollbars`, `inertial_scrolling`, курсоры, `lock_pen`, `lock_eraser`), цвета палитры и активные цвета, толщины кисти/фигур/ластика, список рабочих папок (`workspace_list`, `selected_workspace_index`), полный `EngineConfig` (включая бинды кнопок стилуса), `DocumentConfig` preset и `online_server_url`.
+- Безопасный fallback на значения по умолчанию при отсутствии или повреждении JSON.
+- Unit-тест `roundtrip_and_preserves_stylus_shortcuts_and_server_url`.
+
+## Выявленные недостатки и проблемы (оставшиеся)
+- Настройки сохраняются периодически раз в 10 с и при закрытии окна (`close_force`), но не принудительно при `SIGKILL`.
+- В `online_server_url` сохраняется только базовый URL сервера (намеренно, чтобы capability-токены комнат не попадали на диск).
+
+## История изменений
+- *2026-12-26:* Создан модуль `localsettings.rs`, подключён в `appwindow/mod.rs`, `workspacesbar/mod.rs`, `collaboration.rs`, `main.rs` и `meson.build`.
+
+## Что осталось исправить
+- [ ] (Опционально) Добавить debounce-сохранение через 1 с после изменения параметров в `settingspanel`.

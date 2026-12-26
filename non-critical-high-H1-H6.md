@@ -63,19 +63,15 @@
 
 ---
 
-## H4. `BitmapImage` передаётся как несжатый сырой RGBA в base64 JSON
+## H4. `BitmapImage` передаётся как несжатый сырой RGBA в base64 JSON *(РЕШЕНО, 2026-12-27)*
 
+- **Статус:** **РЕШЕНО (2026-12-27)** — реализован Вариант 2 (Content-Addressed Blob API поверх HTTP + сжатие PNG/JPEG + pre-flight проверка размера и нефатальный `HTTP 413`).
 - **Затронутые файлы:**
-  - `crates/rnote-engine/src/image.rs` (`Image`, сериализация `data`)
-  - `crates/rnote-engine/src/engine/collaboration.rs`
-  - `crates/rnote-ui/src/collaboration.rs`
-  - `online/server.py`
-- **Суть проблемы:**
-  - `Image.data` — несжатый RGBA-буфер, сериализуемый в base64 внутри JSON.
-  - Один скриншот `1920×1080` весит ~8.3 МБ RGBA → **~11.1 МБ JSON**. Две картинки или небольшой PDF мгновенно пробивают лимит `MAX_STATE_BYTES = 24 MiB` (`HTTP 413` → остановка сессии).
-  - При передаче одна картинка проходит 4–5 полных копий и перекодирований в памяти клиента и сервера.
-- **План исправления:**
-  - При сетевой передаче `BitmapImage` (или в протоколе v2) сжимать растровые данные в PNG/WebP (или вынести бинарные изображения в content-addressed blob API поверх HTTP с кэшированием по SHA-256).
+  - `online/server.py` (`PUT`/`HEAD`/`GET /rooms/{room}/blobs/{blob}`, лимиты `16 MiB` на блоб / `128 MiB` и `512` блобов на комнату, атомарное сохранение на диск `<state_dir>/<token>.blobs/<sha256>`, очистка в `expire()` под `blob_lock`)
+  - `online/test_blobs.py` (10 интеграционных тестов загрузки, дедупликации, валидации, лимитов, изоляции комнат, персистентности и очистки)
+  - `crates/rnote-ui/src/collaboration/blobs.rs` (ресайз `> 2048 px`, JPEG q=85 для непрозрачных / PNG для прозрачных, SHA-256 проверка, `BlobStore` с `raw_to_meta` и 128 MiB кэшем, 7 unit-тестов)
+  - `crates/rnote-ui/src/collaboration.rs` (non-image seed при `create`, гидратация на `join`/`resync`/входящих событиях, pre-flight `MAX_STATE_BYTES`, нефатальный `HTTP 413` с `seq.saturating_sub(1)`, `rejected_ids` и warning toast)
+- **Примечание:** Формат `.rnote` и структуры `rnote-engine` не затронуты. Для работы на удалённом сервере необходимо обновить и перезапустить `online/server.py`.
 
 ---
 

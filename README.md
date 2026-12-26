@@ -27,7 +27,7 @@
 - [ ] **H1** — `join_with_render` не пропускает битые штрихи (`skip_invalid = false`).
 - [ ] **H2** — Гонка фонового рендера `EngineTask::UpdateStrokeWithImages` без generation ID.
 - [ ] **H3** — `O(N)`-сканы, двойной JSON-перегон и фризы GTK UI-потока в `CollaborationState`.
-- [ ] **H4** — `BitmapImage` передаётся как несжатый RGBA в base64 JSON.
+- [x] **H4** — `BitmapImage` переведён на content-addressed Blob API (`PUT`/`HEAD`/`GET /rooms/{room}/blobs/{sha256}`), сжатие PNG/JPEG (`<= 2048 px`), pre-flight проверку `24 MiB` и нефатальную обработку `HTTP 413` (Вариант 2, 2026-12-27).
 - [ ] **H5** — Серверные узкие места по памяти (журнал в `dict`), GIL на fan-out, отсутствие rate-limit на `POST /rooms`, тяжёлый autosave.
 - [~] **H6** — Основная задержка long-poll `350–1500 мс` **устранена** через единый WebSocket (Вариант B); остался чанкинг массовых батчей (`Ctrl+A` + сдвиг).
 
@@ -53,6 +53,7 @@
 - [online/test_server.py](files/online/test_server.py.md) — интеграционные и модульные тесты HTTP-сервера (включая C3 и C4).
 - [online/test_live.py](files/online/test_live.py.md) — интеграционные тесты HTTP live-канала (включая C3 и C4).
 - [online/test_ws.py](files/online/test_ws.py.md) — 11 интеграционных тестов WebSocket-транспорта (Вариант B, HTTP↔WS, C3/C4).
+- [online/test_blobs.py](files/online/test_blobs.py.md) — 10 интеграционных тестов content-addressed Blob API (Вариант 2 / H4).
 - [online/deploy/example.invalid.advanced.conf](files/online/deploy/example.invalid.advanced.conf.md) — конфиг nginx с поддержкой WebSocket upgrade.
 
 ### Движок (`crates/rnote-engine/`)
@@ -72,7 +73,8 @@
 - [crates/rnote-engine/src/pens/penholder.rs](files/crates/rnote-engine/src/pens/penholder.rs.md) — диспетчер инструментов.
 
 ### Интерфейс (`crates/rnote-ui/`)
-- [crates/rnote-ui/src/collaboration.rs](files/crates/rnote-ui/src/collaboration.rs.md) — онлайн-клиент GTK, единый WS-координатор с HTTP-fallback (Вариант B), безопасная обработка обрывов (C2); остались H1, H3, H4, чанкинг H6, M5–M8, Low.
+- [crates/rnote-ui/src/collaboration.rs](files/crates/rnote-ui/src/collaboration.rs.md) — онлайн-клиент GTK, единый WS-координатор с HTTP-fallback (Вариант B), безопасная обработка обрывов (C2), интеграция Blob API и нефатального `413` (H4); остались H1, H3, чанкинг H6, M5–M8, Low.
+- [crates/rnote-ui/src/collaboration/blobs.rs](files/crates/rnote-ui/src/collaboration/blobs.rs.md) — content-addressed Blob API: сжатие PNG/JPEG (`<= 2048 px`), SHA-256 проверка, кэш `BlobStore` и pre-flight проверка размера (Вариант 2 / H4).
 - [crates/rnote-ui/src/collaboration/ws_proto.rs](files/crates/rnote-ui/src/collaboration/ws_proto.rs.md) — бинарный 5B-дельта-кодек `0x01–0x09`, zero-drift `DeltaEncoder`, gzip `0x10`/`0x11` (Вариант B).
 - [crates/rnote-ui/src/collaboration/ws_client.rs](files/crates/rnote-ui/src/collaboration/ws_client.rs.md) — полнодуплексный async WS-воркер на `async-tungstenite` + `smol` + `rustls` (Вариант B).
 - [crates/rnote-ui/src/collaboration/live.rs](files/crates/rnote-ui/src/collaboration/live.rs.md) — клиентский live-модуль (16 мс WS-батчинг + HTTP-fallback) и список участников.
@@ -83,6 +85,9 @@
 - [crates/rnote-ui/src/collaboration/live/tests.rs](files/crates/rnote-ui/src/collaboration/live/tests.rs.md) — тесты live-клиента и бинарных WS-кадров.
 - [crates/rnote-ui/src/canvas/input.rs](files/crates/rnote-ui/src/canvas/input.rs.md) — обработка ввода на холсте (остался M6).
 - [crates/rnote-ui/src/canvas/mod.rs](files/crates/rnote-ui/src/canvas/mod.rs.md) — виджет `RnCanvas`, тик и снапшот.
+- [crates/rnote-ui/src/canvaswrapper.rs](files/crates/rnote-ui/src/canvaswrapper.rs.md) — панорамирование, зум и жесты (восстановлен hover-pan верхней кнопкой стилуса).
+- [crates/rnote-ui/src/localsettings.rs](files/crates/rnote-ui/src/localsettings.rs.md) — локальное JSON-хранилище настроек (`~/.config/rnote-online/settings.json`, fallback без GSettings + запоминание адреса сервера).
+- [crates/rnote-ui/src/app/mod.rs](files/crates/rnote-ui/src/app/mod.rs.md) — `RnApp` и проверка совместимости системной схемы GSettings (`has_key` fallback на локальные JSON-настройки).
 - [crates/rnote-ui/src/appwindow/mod.rs](files/crates/rnote-ui/src/appwindow/mod.rs.md) — главное окно, вкладки и заголовок онлайн-комнаты.
 
 ### Документация проекта

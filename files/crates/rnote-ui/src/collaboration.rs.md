@@ -5,7 +5,12 @@
 
 ## Что уже реализовано
 - **[C2 — ИСПРАВЛЕНО]** Устранён риск потери данных при сбое сети/сервера: удалены авто-закрытие вкладки и авто-очистка холста; при ошибке выставляется `unsaved_changes = true` (`should_mark_unsaved_on_stop`), ссылка копируется в буфер и показывается честный toast (`sync_error_toast_message`); добавлены 2 unit-теста.
-- **[Вариант B — РЕАЛИЗОВАНО]** Единый WebSocket-транспорт (`run_ws_session` поверх `ws_client` + `ws_proto`):
+- **[Вариант 2 / H4 — РЕАЛИЗОВАНО]** Интеграция content-addressed Blob API (`collaboration/blobs.rs`), pre-flight проверка размера и нефатальная обработка `HTTP 413`:
+  - при создании комнаты (`create`) отправляется только начальный снапшот без `bitmapimage`, а картинки уходят в `pending_initial_upserts` и загружаются в первом durable-коммите через `/blobs/{sha256}`;
+  - исходящие `bitmapimage` сжимаются и дедуплицируются через `blobs::prepare_outgoing_upserts`; `InFlightCommit.upserts` хранит **исходные** (pre-blobified) штрихи для корректного `409`-ресинка и fallback;
+  - входящие снапшоты, `ExchangeEvent` и WS durable-пакеты гидрируются через `blobs::hydrate_incoming_upserts` / `hydrate_exchange_events` вне UI-потока;
+  - добавлена pre-flight проверка `MAX_STATE_BYTES = 24 MiB` (`ByteCounter` / `ws_commit_json_len` для WS и `raw_len` в `encode_json_body` для HTTP);
+  - `HTTP 413` (и от `/blobs`, и от durable-коммита) больше **не убивает сеанс**: `handle_non_fatal_413` сбрасывает `in_flight` и `has_unacked_local_changes`, откатывает `seq.saturating_sub(1)`, добавляет ID в `rejected_ids` (подавляя повторную отправку до удаления штриха) и показывает пользователю предупреждающий toast (`TOAST_BLOB_TOO_LARGE` / `TOAST_COMMIT_TOO_LARGE` / `TOAST_SERVER_413`).
   - 16 мс батчинг live-кадров (курсоры, 5B дельты штрихов, маркер, лазер, активность);
   - мгновенная отправка durable-коммита по сигналу `durable_wake_rx` при завершении жеста пера + быстрая проверка (50 мс в фокусе / 200 мс в простое), 1 in-flight коммит с идемпотентным ретраем при реконнекте (`200ms..3s` backoff);
   - мгновенный приём `WsInbound::Control(Durable | Ack | Welcome)` с защитой активного жеста пера и активного `Typewriter`;
@@ -14,8 +19,8 @@
 
 ## Выявленные недостатки и проблемы (оставшиеся)
 - **[H1 — High, не критично, но нужно фиксить]:** Вход в комнату вызывает `state.join_with_render(...)` с `skip_invalid = false`.
-- **[H3 — High, не критично, но нужно фиксить]:** Двойной перегон JSON (`String → Value → Vec<u8>` вместо `Box<RawValue>`), `purge_trashed_strokes()` на каждом тике, синхронная обработка `join`/`resync` на UI-потоке.
-- **[H4 — High, не критично, но нужно фиксить]:** `BitmapImage` пересылается как несжатый RGBA в base64 внутри JSON.
+- **[H3 — High, не критично, но нужно фиксить]:** Двойной перегон JSON (`String → Value → Vec<u8>` вместо `Box<RawValue>`), синхронная обработка `join`/`resync` на UI-потоке.
+- ~~**[H4 — РЕШЕНО (2026-12-27)]:**~~ `BitmapImage` сжимается в PNG/JPEG (≤ 2048 px) и пересылается через content-addressed Blob API (`blobs.rs`) с pre-flight проверкой размера и нефатальной обработкой `HTTP 413`.
 - **[H6 — ЧАСТИЧНО ЗАКРЫТО в Варианте B]:** Задержка long-poll 350–1500 мс полностью устранена в WS-режиме (осталась только в legacy HTTP fallback и проблема крупных батчей `VerticalSpaceTool`/`Ctrl+A` без чанкинга).
 - **[M5 — Medium]:** URL без схемы молча подставляет `http://`; LAN-хосты `my-pc:8787` без точки отклоняются.
 - **[M6 — Medium]:** `is_pointer_actively_drawing` полагается на `online_pointer_down` (частично смягчено проверкой `active_brush().is_some()`).
@@ -30,9 +35,13 @@
 - *2026-12-26 (C2):* Убраны авто-закрытие вкладки и авто-очистка холста при ошибке синка; добавлены `should_mark_unsaved_on_stop`, `sync_error_toast_message` и 2 unit-теста.
 - *2026-12-26 (Вариант B):* Внедрён единый WS-координатор (`run_ws_session`) с 16 мс live-батчингом, мгновенным durable wakeup, реконнектом с ретраем, общим `perform_snapshot_resync` и автоматическим fallback на HTTP `/events` + `/live`.
 - *2026-12-26 (Фикс совместимости со старым сервером):* Добавлен флаг `ever_welcomed` (`should_fallback_on_ws_not_found`): если `HTTP 404` приходит на самый первый `GET /rooms/{room}/ws` (старый сервер без `/ws`), клиент автоматически откатывается на HTTP `/events` + `/live` вместо остановки сеанса; после успешного `Welcome` `404` по-прежнему считается истечением комнаты. Добавлен unit-тест `initial_ws_404_falls_back_to_http_but_post_welcome_404_is_fatal`.
+- *2026-12-26 (Фикс лагов локального рисования):* Убраны холостые пробуждения GTK-потока каждые 16 мс по `has_focus()` (теперь 20 мс только при наличии live-данных + мгновенный `live_wake_rx`, 250 мс в простое) и холостые `O(N)` сканы `state.changes()`/`purge_trashed_strokes()` каждые 50 мс — теперь `changes()` вызывается событийно по `store_dirty` (из `emit_handle_widget_flags` и окончания штриха) с редкой 1с страховкой.
+- *2026-12-27 (Вариант 2 / H4):* Подключён `blobs::BlobStore`, `rejected_ids: BTreeSet<String>`, `pending_initial_upserts: BTreeMap<String, Value>`, non-image seed при `create`, гидратация на `join`/`resync`/входящих событиях, pre-flight проверка `MAX_STATE_BYTES` (`ByteCounter`), нефатальная обработка `HTTP 413` (`seq.saturating_sub(1)`, предупреждающие toast без остановки сессии). Добавлен unit-тест `non_fatal_413_rewinds_seq_and_tracks_rejected_ids_until_deleted`.
+- *2026-12-27 (Фикс `HTTP 404` при вставке картинки на старом сервере):* При `prep.blobs_unsupported` показывается однократный предупреждающий toast `TOAST_BLOBS_UNSUPPORTED`, а исходное изображение отправляется inline через существующую pre-flight проверку `24 MiB` вместо остановки сеанса.
 
 ## Что осталось исправить
 - [ ] **H1:** Переключить `join_with_render` на resilient-режим (`skip_invalid = true`).
-- [ ] **H3 / H4:** `Box<RawValue>`, фоновый `join`/`resync`, сжатие `BitmapImage`.
+- [ ] **H3:** `Box<RawValue>`, фоновый `join`/`resync`.
+- [x] **H4:** Реализовано (content-addressed Blob API + PNG/JPEG + pre-flight + нефатальный `413`).
 - [ ] **H6 (остаток):** Чанкинг сверхбольших батчей (`Ctrl+A` + сдвиг) для исключения `413` и вымывания журнала.
 - [ ] **M5 / M6 / M7 / M8 / Low:** Схема URL, порядок `load_snapshot`, flush при ручном `disconnect()`, верхний лимит токена, ранний drop borrow.
