@@ -343,7 +343,7 @@ impl StrokeStore {
 
         let key = Arc::make_mut(&mut self.stroke_components).insert(Arc::new(stroke));
         self.key_tree.insert_with_key(key, bounds);
-        self.chrono_counter += 1;
+        self.chrono_counter = self.chrono_counter.saturating_add(1);
 
         Arc::make_mut(&mut self.trash_components).insert(key, Arc::new(TrashComponent::default()));
         Arc::make_mut(&mut self.selection_components)

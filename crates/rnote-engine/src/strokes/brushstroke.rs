@@ -366,7 +366,6 @@ impl Drawable for BrushStroke {
             Style::Smooth(options) => self.path.draw_composed(cx, options),
             Style::Rough(_) => {
                 // Rough style currently unsupported for pen paths
-                unimplemented!()
             }
             Style::Textured(options) => self.path.draw_composed(cx, options),
         };
@@ -381,7 +380,7 @@ impl Shapeable for BrushStroke {
         let path_bounds = self.path_bounds.unwrap_or_else(|| self.path.bounds());
         match &self.style {
             Style::Smooth(options) => path_bounds.loosened(options.stroke_width * 0.5),
-            Style::Rough(_options) => unimplemented!(),
+            Style::Rough(options) => path_bounds.loosened(options.stroke_width * 0.5),
             Style::Textured(options) => path_bounds.loosened(options.stroke_width),
         }
     }

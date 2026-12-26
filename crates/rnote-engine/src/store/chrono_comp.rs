@@ -101,7 +101,7 @@ impl StrokeStore {
 
     pub(crate) fn update_chrono_to_last(&mut self, key: StrokeKey) {
         if let Some(chrono_comp) = Arc::make_mut(&mut self.chrono_components).get_mut(key) {
-            self.chrono_counter += 1;
+            self.chrono_counter = self.chrono_counter.saturating_add(1);
             Arc::make_mut(chrono_comp).t = self.chrono_counter;
         }
     }

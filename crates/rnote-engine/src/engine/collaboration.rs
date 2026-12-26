@@ -283,6 +283,199 @@ mod tests {
         assert!(follow_up.deletes.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn c1_brushstroke_rough_style_does_not_panic_and_is_rejected() -> anyhow::Result<()> {
+        use crate::Drawable;
+        use crate::strokes::BrushStroke;
+        use p2d::math::Vector2;
+        use rnote_compose::Style;
+        use rnote_compose::penpath::{Element, PenPath};
+        use rnote_compose::style::rough::RoughOptions;
+
+        let path = PenPath::new(Element::new(Vector2::new(10.0, 20.0), 0.5));
+        let rough_bs = BrushStroke::from_penpath(path, Style::Rough(RoughOptions::default()));
+
+        // `bounds()` and `draw()` must not panic with `unimplemented!()`.
+        let bounds = rough_bs.bounds();
+        assert!(bounds.mins[0].is_finite() && bounds.maxs[0].is_finite());
+        bounds.assert_valid()?;
+
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 32, 32)?;
+        let cairo_cx = cairo::Context::new(&surface)?;
+        let mut piet_cx = piet_cairo::CairoRenderContext::new(&cairo_cx);
+        rough_bs.draw(&mut piet_cx, 1.0)?;
+
+        let rough_shared = serde_json::to_value(SharedStroke {
+            stroke: Stroke::BrushStroke(rough_bs),
+            layer: StrokeLayer::UserLayer(0),
+            chrono_t: Some(1),
+        })?;
+
+        // Strict apply must reject it atomically.
+        let mut engine = Engine::default();
+        let mut state = CollaborationState::default();
+        assert!(
+            state
+                .apply_with_options(
+                    &mut engine,
+                    StrokeChanges {
+                        upserts: BTreeMap::from([("rough-bs".to_string(), rough_shared.clone())]),
+                        deletes: vec![],
+                    },
+                    false,
+                )
+                .is_err()
+        );
+        assert!(engine.store.stroke_keys_unordered().is_empty());
+
+        // Resilient apply must skip the rough brushstroke and apply valid sibling strokes.
+        let valid_shared = serde_json::to_value(SharedStroke {
+            stroke: Stroke::ShapeStroke(ShapeStroke::default()),
+            layer: StrokeLayer::UserLayer(0),
+            chrono_t: Some(2),
+        })?;
+        let (flags, skipped) = state.apply_resilient(
+            &mut engine,
+            StrokeChanges {
+                upserts: BTreeMap::from([
+                    ("rough-bs".to_string(), rough_shared),
+                    ("valid-shape".to_string(), valid_shared),
+                ]),
+                deletes: vec![],
+            },
+            false,
+        )?;
+        assert_eq!(skipped, 1);
+        assert!(flags.store_modified);
+        assert_eq!(engine.store.stroke_keys_unordered().len(), 1);
+        assert!(state.capture(&engine)?.contains_key("valid-shape"));
+        Ok(())
+    }
+
+    #[test]
+    fn c1_chrono_t_u32_max_does_not_overflow_or_break_ordering() -> anyhow::Result<()> {
+        // 1. Direct StrokeStore saturation check: setting chrono_t = u32::MAX must not panic on
+        //    subsequent insert_stroke or update_chrono_to_last.
+        let mut direct_engine = Engine::default();
+        let k1 = add(&mut direct_engine);
+        direct_engine
+            .store
+            .set_chrono_layer_and_t(k1, StrokeLayer::UserLayer(0), Some(u32::MAX));
+        let k2 = add(&mut direct_engine);
+        direct_engine.store.update_chrono_to_last(k1);
+        assert_eq!(direct_engine.store.chrono_t(k1), Some(u32::MAX));
+        assert_eq!(direct_engine.store.chrono_t(k2), Some(u32::MAX));
+
+        // 2. Collaboration path: remote stroke with chrono_t = u32::MAX is sanitized so local
+        //    counter does not overflow or saturate, preserving chronological ordering.
+        let mut engine = Engine::default();
+        let mut state = CollaborationState::default();
+        let remote_max = serde_json::to_value(SharedStroke {
+            stroke: Stroke::ShapeStroke(ShapeStroke::default()),
+            layer: StrokeLayer::UserLayer(0),
+            chrono_t: Some(u32::MAX),
+        })?;
+        let (flags, skipped) = state.apply_resilient(
+            &mut engine,
+            StrokeChanges {
+                upserts: BTreeMap::from([("max-chrono".to_string(), remote_max)]),
+                deletes: vec![],
+            },
+            false,
+        )?;
+        assert_eq!(skipped, 0);
+        assert!(flags.store_modified);
+        assert!(state.changes(&engine)?.is_empty());
+
+        let local_a = add(&mut engine);
+        let local_b = add(&mut engine);
+        let t_a_before = engine.store.chrono_t(local_a).unwrap();
+        let t_b = engine.store.chrono_t(local_b).unwrap();
+        assert!(t_a_before < t_b);
+
+        engine.store.update_chrono_to_last(local_a);
+        let t_a_after = engine.store.chrono_t(local_a).unwrap();
+        assert!(t_a_after > t_b);
+        Ok(())
+    }
+
+    #[test]
+    fn c1_bitmap_image_overflow_dimensions_rejected_and_skipped() -> anyhow::Result<()> {
+        use crate::Drawable;
+        use crate::Image;
+        use crate::image::ImageMemoryFormat;
+        use crate::strokes::BitmapImage;
+        use rnote_compose::shapes::Rectangle;
+
+        let malicious_bitmap = BitmapImage {
+            image: Image {
+                data: glib::Bytes::from_owned(Vec::new()),
+                rectangle: Rectangle::default(),
+                pixel_width: 65536,
+                pixel_height: 16384,
+                memory_format: ImageMemoryFormat::R8g8b8a8Premultiplied,
+            },
+            rectangle: Rectangle::default(),
+        };
+
+        assert!(malicious_bitmap.image.assert_valid().is_err());
+
+        // `BitmapImage::draw` must also return Err cleanly instead of panicking.
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 16, 16)?;
+        let cairo_cx = cairo::Context::new(&surface)?;
+        let mut piet_cx = piet_cairo::CairoRenderContext::new(&cairo_cx);
+        assert!(malicious_bitmap.draw(&mut piet_cx, 1.0).is_err());
+
+        let malicious_shared = serde_json::to_value(SharedStroke {
+            stroke: Stroke::BitmapImage(malicious_bitmap),
+            layer: StrokeLayer::Image,
+            chrono_t: Some(1),
+        })?;
+        let valid_shared = serde_json::to_value(SharedStroke {
+            stroke: Stroke::ShapeStroke(ShapeStroke::default()),
+            layer: StrokeLayer::UserLayer(0),
+            chrono_t: Some(2),
+        })?;
+
+        // Strict apply rejects atomically.
+        let mut engine = Engine::default();
+        let mut state = CollaborationState::default();
+        assert!(
+            state
+                .apply_with_options(
+                    &mut engine,
+                    StrokeChanges {
+                        upserts: BTreeMap::from([(
+                            "bad-bitmap".to_string(),
+                            malicious_shared.clone(),
+                        )]),
+                        deletes: vec![],
+                    },
+                    false,
+                )
+                .is_err()
+        );
+        assert!(engine.store.stroke_keys_unordered().is_empty());
+
+        // Resilient apply skips the malicious bitmap without panicking and applies the valid stroke.
+        let (flags, skipped) = state.apply_resilient(
+            &mut engine,
+            StrokeChanges {
+                upserts: BTreeMap::from([
+                    ("bad-bitmap".to_string(), malicious_shared),
+                    ("good-shape".to_string(), valid_shared),
+                ]),
+                deletes: vec![],
+            },
+            false,
+        )?;
+        assert_eq!(skipped, 1);
+        assert!(flags.store_modified);
+        assert_eq!(engine.store.stroke_keys_unordered().len(), 1);
+        assert!(state.capture(&engine)?.contains_key("good-shape"));
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,7 +557,55 @@ impl StrokeChanges {
     }
 }
 
+/// Upper bound for remote `chrono_t` values accepted from peers.
+/// Values above this threshold are sanitized to `None` so a malicious peer
+/// cannot saturate `StrokeStore::chrono_counter` or break local ordering.
+const MAX_REMOTE_CHRONO_T: u32 = u32::MAX / 2;
+
 impl CollaborationState {
+    fn validate_and_sanitize_shared_stroke(shared: &mut SharedStroke) -> anyhow::Result<()> {
+        match &shared.stroke {
+            Stroke::BrushStroke(bs) => {
+                if matches!(bs.style, rnote_compose::Style::Rough(_)) {
+                    anyhow::bail!("BrushStroke with unsupported Rough style");
+                }
+            }
+            Stroke::BitmapImage(bi) => {
+                bi.image.assert_valid()?;
+            }
+            Stroke::ShapeStroke(_) | Stroke::TextStroke(_) | Stroke::VectorImage(_) => {}
+        }
+
+        let bounds = shared.stroke.bounds();
+        if !bounds.mins[0].is_finite()
+            || !bounds.mins[1].is_finite()
+            || !bounds.maxs[0].is_finite()
+            || !bounds.maxs[1].is_finite()
+        {
+            anyhow::bail!("Stroke has non-finite bounds: {bounds:?}");
+        }
+        bounds.assert_valid()?;
+
+        if let Some(t) = shared.chrono_t
+            && t > MAX_REMOTE_CHRONO_T
+        {
+            tracing::warn!(
+                "Sanitizing out-of-range remote chrono_t ({t}) to local chrono counter"
+            );
+            shared.chrono_t = None;
+        }
+
+        Ok(())
+    }
+
+    fn decode_and_validate_shared_stroke(
+        value: serde_json::Value,
+    ) -> anyhow::Result<SharedStroke> {
+        let mut shared = serde_json::from_value::<SharedStroke>(value)?;
+        Self::validate_and_sanitize_shared_stroke(&mut shared)?;
+        Ok(shared)
+    }
+
     /// Reserve the same session-local ID for a live preview and its durable upsert.
     pub fn stroke_id(&mut self, key: StrokeKey) -> &str {
         self.keys.entry(key).or_insert_with(|| {
@@ -650,7 +891,7 @@ impl CollaborationState {
             if pending_upserts.contains_key(id) || pending_deletes.contains(id) {
                 continue;
             }
-            match serde_json::from_value::<SharedStroke>(value.clone()) {
+            match Self::decode_and_validate_shared_stroke(value.clone()) {
                 Ok(shared) => {
                     pending_upserts.insert(id.clone(), shared);
                 }
@@ -842,13 +1083,13 @@ impl CollaborationState {
         let mut decoded = Vec::with_capacity(changes.upserts.len());
         let mut skipped_invalid = 0usize;
         for (id, value) in changes.upserts {
-            match serde_json::from_value::<SharedStroke>(value) {
+            match Self::decode_and_validate_shared_stroke(value) {
                 Ok(shared) => decoded.push((id, shared)),
                 Err(err) if skip_invalid => {
                     tracing::warn!("Skipping invalid remote stroke {id}: {err:?}");
                     skipped_invalid += 1;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(err),
             }
         }
 

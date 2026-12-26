@@ -136,6 +136,8 @@ impl Drawable for Image {
     ///
     /// `image_scale` has no meaning here, because the bitmap is already provided.
     fn draw(&self, cx: &mut impl piet::RenderContext, _image_scale: f64) -> anyhow::Result<()> {
+        self.assert_valid()?;
+
         let data: std::borrow::Cow<'_, [u8]> = match self.memory_format {
             ImageMemoryFormat::R8g8b8a8Premultiplied => std::borrow::Cow::Borrowed(&self.data),
             ImageMemoryFormat::B8g8r8a8Premultiplied => {
@@ -182,19 +184,55 @@ impl Transformable for Image {
 }
 
 impl Image {
+    /// Maximum allowed pixel dimension along either axis.
+    pub const MAX_IMAGE_DIM_PX: u32 = 16_384;
+    /// Maximum allowed raw RGBA/BGRA pixel buffer size in bytes (256 MiB).
+    pub const MAX_IMAGE_DATA_BYTES: usize = 256 * 1024 * 1024;
+
     pub fn assert_valid(&self) -> anyhow::Result<()> {
-        self.rectangle.bounds().assert_valid()?;
+        let bounds = self.rectangle.bounds();
+        if !bounds.mins[0].is_finite()
+            || !bounds.mins[1].is_finite()
+            || !bounds.maxs[0].is_finite()
+            || !bounds.maxs[1].is_finite()
+        {
+            return Err(anyhow::anyhow!(
+                "Asserting image validity failed, non-finite bounds `{bounds:?}`."
+            ));
+        }
+        bounds.assert_valid()?;
 
         if self.pixel_width == 0
             || self.pixel_height == 0
-            || self.data.len() as u32 != 4 * self.pixel_width * self.pixel_height
+            || self.pixel_width > Self::MAX_IMAGE_DIM_PX
+            || self.pixel_height > Self::MAX_IMAGE_DIM_PX
         {
-            Err(anyhow::anyhow!(
-                "Asserting image validity failed, invalid size or data."
-            ))
-        } else {
-            Ok(())
+            return Err(anyhow::anyhow!(
+                "Asserting image validity failed, invalid dimensions ({}x{}).",
+                self.pixel_width,
+                self.pixel_height
+            ));
         }
+
+        let expected_len = (self.pixel_width as u64)
+            .checked_mul(self.pixel_height as u64)
+            .and_then(|px| px.checked_mul(4))
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Asserting image validity failed, byte length overflow ({}x{}).",
+                    self.pixel_width,
+                    self.pixel_height
+                )
+            })?;
+
+        if expected_len > Self::MAX_IMAGE_DATA_BYTES || self.data.len() != expected_len {
+            return Err(anyhow::anyhow!(
+                "Asserting image validity failed, invalid size or data."
+            ));
+        }
+
+        Ok(())
     }
 
     pub fn try_from_encoded_bytes(bytes: &[u8]) -> Result<Self, anyhow::Error> {
@@ -288,12 +326,20 @@ impl Image {
     pub fn to_memtexture(&self) -> Result<gtk4::gdk::MemoryTexture, anyhow::Error> {
         self.assert_valid()?;
 
+        let width = i32::try_from(self.pixel_width)
+            .context("Image pixel_width exceeds i32::MAX for MemoryTexture")?;
+        let height = i32::try_from(self.pixel_height)
+            .context("Image pixel_height exceeds i32::MAX for MemoryTexture")?;
+        let stride = (self.pixel_width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("Image stride overflow"))?;
+
         Ok(gtk4::gdk::MemoryTexture::new(
-            self.pixel_width as i32,
-            self.pixel_height as i32,
+            width,
+            height,
             self.memory_format.into(),
             &self.data,
-            (self.pixel_width * 4) as usize,
+            stride,
         ))
     }
 
@@ -413,4 +459,51 @@ pub(super) fn convert_image_bgra_to_rgba(_width: u32, _height: u32, mut bytes: V
         src[3] = alpha;
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assert_valid_rejects_u32_overflow_and_oversized_dimensions() {
+        // 4 * 65536 * 16384 == 2^32, which wraps to 0 in u32 and overflows in debug builds.
+        let wrapping_img = Image {
+            data: glib::Bytes::from_owned(Vec::new()),
+            rectangle: Rectangle::default(),
+            pixel_width: 65536,
+            pixel_height: 16384,
+            memory_format: ImageMemoryFormat::R8g8b8a8Premultiplied,
+        };
+        assert!(wrapping_img.assert_valid().is_err());
+
+        let max_dims_img = Image {
+            data: glib::Bytes::from_owned(Vec::new()),
+            rectangle: Rectangle::default(),
+            pixel_width: u32::MAX,
+            pixel_height: u32::MAX,
+            memory_format: ImageMemoryFormat::R8g8b8a8Premultiplied,
+        };
+        assert!(max_dims_img.assert_valid().is_err());
+
+        // Within MAX_IMAGE_DIM_PX per axis, but exceeds MAX_IMAGE_DATA_BYTES (1 GiB > 256 MiB)
+        let huge_area_img = Image {
+            data: glib::Bytes::from_owned(Vec::new()),
+            rectangle: Rectangle::default(),
+            pixel_width: Image::MAX_IMAGE_DIM_PX,
+            pixel_height: Image::MAX_IMAGE_DIM_PX,
+            memory_format: ImageMemoryFormat::R8g8b8a8Premultiplied,
+        };
+        assert!(huge_area_img.assert_valid().is_err());
+
+        // Valid 2x2 RGBA image passes.
+        let valid_img = Image {
+            data: glib::Bytes::from_owned(vec![0u8; 2 * 2 * 4]),
+            rectangle: Rectangle::default(),
+            pixel_width: 2,
+            pixel_height: 2,
+            memory_format: ImageMemoryFormat::R8g8b8a8Premultiplied,
+        };
+        assert!(valid_img.assert_valid().is_ok());
+    }
 }
