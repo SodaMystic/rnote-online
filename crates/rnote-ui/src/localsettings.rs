@@ -2,7 +2,7 @@
 //!
 //! Used as a seamless fallback when the compiled GSettings schema is not installed
 //! (e.g. when running `target/debug/rnote` directly without `meson`/Flatpak), and
-//! also stores client-only online preferences such as the last server URL.
+//! also stores client-only online preferences such as the server history.
 
 use crate::{RnAppWindow, env};
 use adw::prelude::*;
@@ -17,6 +17,7 @@ use tracing::{debug, error, warn};
 
 const SETTINGS_DIR_NAME: &str = "rnote-online";
 const SETTINGS_FILE_NAME: &str = "settings.json";
+const ONLINE_SERVER_HISTORY_LIMIT: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LocalWorkspaceEntry {
@@ -63,7 +64,7 @@ pub(crate) struct LocalSettings {
     pub(crate) engine_config: Option<EngineConfig>,
     pub(crate) document_config_preset: Option<DocumentConfig>,
 
-    pub(crate) online_server_url: Option<String>,
+    online_server_history: Vec<String>,
     pub(crate) online_nickname: Option<String>,
     pub(crate) online_cursor_color: Option<String>,
 }
@@ -115,10 +116,23 @@ impl Default for LocalSettings {
             engine_config: None,
             document_config_preset: None,
 
-            online_server_url: None,
+            online_server_history: Vec::new(),
             online_nickname: None,
             online_cursor_color: None,
         }
+    }
+}
+
+impl LocalSettings {
+    fn remember_online_server(&mut self, server_url: &str) -> bool {
+        if self.online_server_history.first().map(String::as_str) == Some(server_url) {
+            return false;
+        }
+        self.online_server_history.retain(|url| url != server_url);
+        self.online_server_history.insert(0, server_url.to_owned());
+        self.online_server_history
+            .truncate(ONLINE_SERVER_HISTORY_LIMIT);
+        true
     }
 }
 
@@ -182,28 +196,42 @@ fn save_to_path(path: &Path, settings: &LocalSettings) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn load_online_server_url() -> Option<String> {
-    let path = settings_file_path().ok()?;
-    load_from_path(&path)
-        .online_server_url
-        .filter(|s| !s.trim().is_empty())
+fn lock_settings(path: &Path) -> anyhow::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // The lock must survive replacement of the JSON file by a settings writer.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
-pub(crate) fn save_online_server_url(server_url: &str) {
-    let trimmed = server_url.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    let Ok(path) = settings_file_path() else {
-        return;
-    };
+fn update_local_settings(update: impl FnOnce(&mut LocalSettings) -> bool) -> anyhow::Result<()> {
+    let path = settings_file_path()?;
+    let _lock = lock_settings(&path)?;
     let mut settings = load_from_path(&path);
-    if settings.online_server_url.as_deref() == Some(trimmed) {
-        return;
+    if update(&mut settings) {
+        save_to_path(&path, &settings)?;
     }
-    settings.online_server_url = Some(trimmed.to_owned());
-    if let Err(err) = save_to_path(&path, &settings) {
-        warn!("Failed to persist online server URL: {err:?}");
+    Ok(())
+}
+
+pub(crate) fn load_online_server_history() -> Vec<String> {
+    let Ok(path) = settings_file_path() else {
+        return Vec::new();
+    };
+    load_from_path(&path).online_server_history
+}
+
+pub(crate) fn remember_online_server(server_url: &str) {
+    if let Err(err) = update_local_settings(|settings| settings.remember_online_server(server_url))
+    {
+        warn!("Failed to persist online server history: {err:?}");
     }
 }
 
@@ -216,15 +244,13 @@ pub(crate) fn load_online_nickname() -> Option<String> {
 
 pub(crate) fn save_online_nickname(nickname: Option<&str>) {
     let normalized = nickname.map(str::trim).filter(|s| !s.is_empty());
-    let Ok(path) = settings_file_path() else {
-        return;
-    };
-    let mut settings = load_from_path(&path);
-    if settings.online_nickname.as_deref() == normalized {
-        return;
-    }
-    settings.online_nickname = normalized.map(str::to_owned);
-    if let Err(err) = save_to_path(&path, &settings) {
+    if let Err(err) = update_local_settings(|settings| {
+        if settings.online_nickname.as_deref() == normalized {
+            return false;
+        }
+        settings.online_nickname = normalized.map(str::to_owned);
+        true
+    }) {
         warn!("Failed to persist online nickname: {err:?}");
     }
 }
@@ -238,15 +264,13 @@ pub(crate) fn load_online_cursor_color() -> Option<String> {
 
 pub(crate) fn save_online_cursor_color(color: Option<&str>) {
     let normalized = color.map(str::trim).filter(|s| !s.is_empty());
-    let Ok(path) = settings_file_path() else {
-        return;
-    };
-    let mut settings = load_from_path(&path);
-    if settings.online_cursor_color.as_deref() == normalized {
-        return;
-    }
-    settings.online_cursor_color = normalized.map(str::to_owned);
-    if let Err(err) = save_to_path(&path, &settings) {
+    if let Err(err) = update_local_settings(|settings| {
+        if settings.online_cursor_color.as_deref() == normalized {
+            return false;
+        }
+        settings.online_cursor_color = normalized.map(str::to_owned);
+        true
+    }) {
         warn!("Failed to persist online cursor color: {err:?}");
     }
 }
@@ -345,7 +369,8 @@ impl RnAppWindow {
 
     pub(crate) fn save_local_settings(&self) -> anyhow::Result<()> {
         let path = settings_file_path()?;
-        // Preserve fields managed outside AppWindow (such as `online_server_url`).
+        let _lock = lock_settings(&path)?;
+        // Preserve fields managed outside AppWindow, including online preferences.
         let mut s = load_from_path(&path);
 
         s.is_maximized = self.is_maximized();
@@ -466,8 +491,11 @@ mod tests {
     use rnote_engine::pens::shortcuts::{ShortcutAction, ShortcutMode};
 
     #[test]
-    fn roundtrip_and_preserves_stylus_shortcuts_and_server_url() {
-        let dir = std::env::temp_dir().join(format!("rnote-local-settings-test-{}", uuid::Uuid::new_v4()));
+    fn roundtrip_and_preserves_stylus_shortcuts_and_server_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "rnote-local-settings-test-{}",
+            uuid::Uuid::new_v4()
+        ));
         let path = dir.join(SETTINGS_FILE_NAME);
 
         let mut engine_cfg = EngineConfig::default();
@@ -486,7 +514,7 @@ mod tests {
             righthanded: false,
             brush_widths: [1.5, 4.5, 10.0],
             engine_config: Some(engine_cfg),
-            online_server_url: Some("https://example.org".to_owned()),
+            online_server_history: vec!["https://example.org".to_owned()],
             workspace_list: vec![LocalWorkspaceEntry {
                 dir: "/tmp".to_owned(),
                 icon: "folder-symbolic".to_owned(),
@@ -505,7 +533,7 @@ mod tests {
         assert!(loaded.is_maximized);
         assert!(!loaded.righthanded);
         assert_eq!(loaded.brush_widths, [1.5, 4.5, 10.0]);
-        assert_eq!(loaded.online_server_url.as_deref(), Some("https://example.org"));
+        assert_eq!(loaded.online_server_history, s.online_server_history);
         assert_eq!(loaded.workspace_list, s.workspace_list);
         assert_eq!(
             loaded
@@ -525,5 +553,30 @@ mod tests {
         assert_eq!(fallback.color_scheme, "default");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_history_starts_empty_with_legacy_settings_and_keeps_unique_recent_servers() {
+        // A legacy URL records an attempt, which may not have connected successfully.
+        let mut settings: LocalSettings = serde_json::from_str(
+            r#"{"online_server_url":"https://example.org","online_nickname":"Alice"}"#,
+        )
+        .unwrap();
+        assert!(settings.online_server_history.is_empty());
+        assert_eq!(settings.online_nickname.as_deref(), Some("Alice"));
+
+        let servers: Vec<_> = (0..=ONLINE_SERVER_HISTORY_LIMIT)
+            .map(|index| format!("https://server-{index}.example.org"))
+            .collect();
+        for url in &servers {
+            assert!(settings.remember_online_server(url));
+        }
+        let mut expected: Vec<_> = servers[1..].iter().rev().cloned().collect();
+        assert_eq!(settings.online_server_history, expected);
+
+        assert!(settings.remember_online_server(&servers[1]));
+        assert!(!settings.remember_online_server(&servers[1]));
+        expected.rotate_right(1);
+        assert_eq!(settings.online_server_history, expected);
     }
 }

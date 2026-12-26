@@ -2009,19 +2009,53 @@ async fn connect_dialog(window: &RnAppWindow) {
     let Some(canvas) = window.active_tab_canvas() else {
         return;
     };
-    let default_input =
-        crate::localsettings::load_online_server_url().unwrap_or_else(|| "http://127.0.0.1:8787".to_owned());
+    let server_history = crate::localsettings::load_online_server_history();
     let default_nickname = crate::localsettings::load_online_nickname().unwrap_or_default();
-    let default_color = crate::localsettings::load_online_cursor_color()
-        .and_then(|c| ws_proto::sanitize_color(&c));
+    let default_color =
+        crate::localsettings::load_online_cursor_color().and_then(|c| ws_proto::sanitize_color(&c));
     let selected_color = Rc::new(RefCell::new(default_color.clone()));
 
     let entry = gtk4::Entry::builder()
-        .text(&default_input)
+        .text(server_history.first().map_or("", String::as_str))
         .placeholder_text("Адрес сервера или ссылка на комнату")
         .activates_default(true)
         .hexpand(true)
         .build();
+    let server_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    server_row.append(&entry);
+    if !server_history.is_empty() {
+        let menu = gio::Menu::new();
+        for server_url in server_history {
+            // GTK menu labels use underscores to mark keyboard mnemonics.
+            let label = server_url.replace('_', "__");
+            let item = gio::MenuItem::new(Some(&label), None);
+            item.set_action_and_target_value(
+                Some("history.select-server"),
+                Some(&server_url.to_variant()),
+            );
+            menu.append_item(&item);
+        }
+        let select_server = gio::SimpleAction::new("select-server", Some(glib::VariantTy::STRING));
+        select_server.connect_activate(glib::clone!(
+            #[weak]
+            entry,
+            move |_, target| {
+                if let Some(server_url) = target.and_then(glib::Variant::str) {
+                    entry.set_text(server_url);
+                    entry.grab_focus();
+                }
+            }
+        ));
+        let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&select_server);
+        let history_button = gtk4::MenuButton::builder()
+            .label("История серверов")
+            .always_show_arrow(true)
+            .menu_model(&menu)
+            .build();
+        history_button.insert_action_group("history", Some(&actions));
+        server_row.append(&history_button);
+    }
     let nickname_entry = gtk4::Entry::builder()
         .text(&default_nickname)
         .placeholder_text("Никнейм (необязательно)")
@@ -2126,7 +2160,7 @@ async fn connect_dialog(window: &RnAppWindow) {
         .orientation(gtk4::Orientation::Vertical)
         .spacing(8)
         .build();
-    form.append(&entry);
+    form.append(&server_row);
     form.append(&nickname_entry);
     form.append(&color_label);
     form.append(&color_row);
@@ -2146,7 +2180,7 @@ async fn connect_dialog(window: &RnAppWindow) {
         #[weak]
         dialog,
         move |entry| {
-            let default = if entry.text().contains("/rooms/") {
+            let default = if validate_url(&entry.text(), true).is_ok() {
                 "join"
             } else {
                 "create"
@@ -2167,16 +2201,6 @@ async fn connect_dialog(window: &RnAppWindow) {
         .and_then(ws_proto::sanitize_color);
     crate::localsettings::save_online_nickname(nickname.as_deref());
     crate::localsettings::save_online_cursor_color(cursor_color.as_deref());
-    if let Ok(validated) = validate_url(&input, !create) {
-        let server_base = if create {
-            validated
-        } else if let Some(idx) = validated.find("/rooms/") {
-            validated[..idx].to_owned()
-        } else {
-            validated
-        };
-        crate::localsettings::save_online_server_url(&server_base);
-    }
     window.overlays().progressbar_start_pulsing();
     let result = start(window, &canvas, &input, create, nickname, cursor_color).await;
     match result {
@@ -2296,6 +2320,11 @@ async fn start(
         window.handle_widget_flags(flags, &canvas);
         (canvas, url, snapshot.revision, VecDeque::new())
     };
+
+    // Keep the server base (including any reverse-proxy prefix) without the room token.
+    if let Some((server_url, _)) = url.rsplit_once("/rooms/") {
+        crate::localsettings::remember_online_server(server_url.trim_end_matches('/'));
+    }
 
     let running = Rc::new(Cell::new(true));
     let state = Rc::new(RefCell::new(state));
