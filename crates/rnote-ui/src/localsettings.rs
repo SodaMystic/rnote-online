@@ -1,0 +1,481 @@
+//! Local JSON settings persistence (`~/.config/rnote-online/settings.json`).
+//!
+//! Used as a seamless fallback when the compiled GSettings schema is not installed
+//! (e.g. when running `target/debug/rnote` directly without `meson`/Flatpak), and
+//! also stores client-only online preferences such as the last server URL.
+
+use crate::{RnAppWindow, env};
+use adw::prelude::*;
+use gtk4::{gdk, glib, glib::clone, subclass::prelude::*};
+use rnote_engine::{document::DocumentConfig, engine::EngineConfig, pens::PenMode};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use tracing::{debug, error, warn};
+
+const SETTINGS_DIR_NAME: &str = "rnote-online";
+const SETTINGS_FILE_NAME: &str = "settings.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LocalWorkspaceEntry {
+    pub(crate) dir: String,
+    pub(crate) icon: String,
+    pub(crate) color: u32,
+    pub(crate) name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct LocalSettings {
+    pub(crate) window_width: i32,
+    pub(crate) window_height: i32,
+    pub(crate) is_maximized: bool,
+    pub(crate) sidebar_show: bool,
+    pub(crate) color_scheme: String,
+
+    pub(crate) autosave: bool,
+    pub(crate) autosave_interval_secs: u32,
+    pub(crate) righthanded: bool,
+    pub(crate) block_pinch_zoom: bool,
+    pub(crate) touch_drawing: bool,
+    pub(crate) respect_borders: bool,
+    pub(crate) show_scrollbars: bool,
+    pub(crate) inertial_scrolling: bool,
+    pub(crate) regular_cursor: String,
+    pub(crate) drawing_cursor: String,
+    pub(crate) show_drawing_cursor: bool,
+    pub(crate) lock_pen: bool,
+    pub(crate) lock_eraser: bool,
+
+    pub(crate) active_stroke_color: [f64; 4],
+    pub(crate) active_fill_color: [f64; 4],
+    pub(crate) colorpicker_colors: [[f64; 4]; 9],
+
+    pub(crate) brush_widths: [f64; 3],
+    pub(crate) shaper_widths: [f64; 3],
+    pub(crate) eraser_widths: [f64; 3],
+
+    pub(crate) selected_workspace_index: u32,
+    pub(crate) workspace_list: Vec<LocalWorkspaceEntry>,
+
+    pub(crate) engine_config: Option<EngineConfig>,
+    pub(crate) document_config_preset: Option<DocumentConfig>,
+
+    pub(crate) online_server_url: Option<String>,
+}
+
+impl Default for LocalSettings {
+    fn default() -> Self {
+        Self {
+            window_width: -1,
+            window_height: -1,
+            is_maximized: false,
+            sidebar_show: false,
+            color_scheme: "default".to_owned(),
+
+            autosave: true,
+            autosave_interval_secs: 120,
+            righthanded: true,
+            block_pinch_zoom: false,
+            touch_drawing: false,
+            respect_borders: false,
+            show_scrollbars: false,
+            inertial_scrolling: true,
+            regular_cursor: "cursor-dot-medium".to_owned(),
+            drawing_cursor: "cursor-dot-small".to_owned(),
+            show_drawing_cursor: true,
+            lock_pen: false,
+            lock_eraser: true,
+
+            active_stroke_color: [0.0, 0.0, 0.0, 1.0],
+            active_fill_color: [0.0, 0.0, 0.0, 0.0],
+            colorpicker_colors: [
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.597, 0.753, 0.941, 1.0],
+                [0.101, 0.371, 0.703, 1.0],
+                [0.148, 0.632, 0.410, 1.0],
+                [0.957, 0.757, 0.066, 1.0],
+                [0.898, 0.378, 0.0, 1.0],
+                [0.644, 0.113, 0.175, 1.0],
+            ],
+
+            brush_widths: [2.0, 6.0, 12.0],
+            shaper_widths: [2.0, 6.0, 12.0],
+            eraser_widths: [4.0, 9.0, 24.0],
+
+            selected_workspace_index: 0,
+            workspace_list: Vec::new(),
+
+            engine_config: None,
+            document_config_preset: None,
+
+            online_server_url: None,
+        }
+    }
+}
+
+fn rgba_to_array(c: gdk::RGBA) -> [f64; 4] {
+    [
+        c.red() as f64,
+        c.green() as f64,
+        c.blue() as f64,
+        c.alpha() as f64,
+    ]
+}
+
+fn array_to_rgba(a: [f64; 4]) -> gdk::RGBA {
+    gdk::RGBA::new(a[0] as f32, a[1] as f32, a[2] as f32, a[3] as f32)
+}
+
+pub(crate) fn settings_file_path() -> anyhow::Result<PathBuf> {
+    let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => std::env::home_dir()
+            .ok_or_else(|| anyhow::anyhow!("Unable to retrieve home dir for local settings"))?
+            .join(".config"),
+    };
+    Ok(base.join(SETTINGS_DIR_NAME).join(SETTINGS_FILE_NAME))
+}
+
+fn load_from_path(path: &Path) -> LocalSettings {
+    match fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<LocalSettings>(&raw) {
+            Ok(settings) => {
+                debug!("Loaded local settings from '{}'", path.display());
+                settings
+            }
+            Err(err) => {
+                warn!(
+                    "Failed to parse local settings '{}', using defaults: {err:?}",
+                    path.display()
+                );
+                LocalSettings::default()
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => LocalSettings::default(),
+        Err(err) => {
+            warn!(
+                "Failed to read local settings '{}', using defaults: {err:?}",
+                path.display()
+            );
+            LocalSettings::default()
+        }
+    }
+}
+
+fn save_to_path(path: &Path, settings: &LocalSettings) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_vec_pretty(settings)?;
+    fs::write(&tmp, json)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub(crate) fn load_online_server_url() -> Option<String> {
+    let path = settings_file_path().ok()?;
+    load_from_path(&path)
+        .online_server_url
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn save_online_server_url(server_url: &str) {
+    let trimmed = server_url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(path) = settings_file_path() else {
+        return;
+    };
+    let mut settings = load_from_path(&path);
+    if settings.online_server_url.as_deref() == Some(trimmed) {
+        return;
+    }
+    settings.online_server_url = Some(trimmed.to_owned());
+    if let Err(err) = save_to_path(&path, &settings) {
+        warn!("Failed to persist online server URL: {err:?}");
+    }
+}
+
+impl RnAppWindow {
+    pub(crate) fn load_local_settings(&self) -> anyhow::Result<()> {
+        let path = settings_file_path()?;
+        let s = load_from_path(&path);
+
+        if s.is_maximized {
+            self.maximize();
+        } else if s.window_width > 0 && s.window_height > 0 {
+            self.set_default_size(s.window_width, s.window_height);
+        }
+
+        self.split_view().set_show_sidebar(s.sidebar_show);
+        self.app()
+            .activate_action("color-scheme", Some(&s.color_scheme.to_variant()));
+
+        self.set_autosave(s.autosave);
+        self.set_autosave_interval_secs(s.autosave_interval_secs);
+        self.set_righthanded(s.righthanded);
+        self.set_block_pinch_zoom(s.block_pinch_zoom);
+        self.set_touch_drawing(s.touch_drawing);
+        self.set_respect_borders(s.respect_borders);
+        self.set_lock_pen_state(PenMode::Pen, s.lock_pen);
+        self.set_lock_pen_state(PenMode::Eraser, s.lock_eraser);
+
+        let sp = self.sidebar().settings_panel();
+        sp.general_show_scrollbars_row()
+            .set_active(s.show_scrollbars);
+        sp.general_inertial_scrolling_row()
+            .set_active(s.inertial_scrolling);
+        sp.general_regular_cursor_picker()
+            .set_picked(Some(s.regular_cursor));
+        sp.general_drawing_cursor_picker()
+            .set_picked(Some(s.drawing_cursor));
+        sp.general_show_drawing_cursor_row()
+            .set_active(s.show_drawing_cursor);
+
+        let cp = self.overlays().colorpicker();
+        cp.set_stroke_color(array_to_rgba(s.active_stroke_color));
+        cp.set_fill_color(array_to_rgba(s.active_fill_color));
+        let setters = [
+            cp.setter_1(),
+            cp.setter_2(),
+            cp.setter_3(),
+            cp.setter_4(),
+            cp.setter_5(),
+            cp.setter_6(),
+            cp.setter_7(),
+            cp.setter_8(),
+            cp.setter_9(),
+        ];
+        for (setter, color) in setters.into_iter().zip(s.colorpicker_colors) {
+            setter.set_color(array_to_rgba(color));
+        }
+
+        let brush_wp = self.overlays().penssidebar().brush_page().stroke_width_picker();
+        brush_wp.setter_1().set_stroke_width(s.brush_widths[0]);
+        brush_wp.setter_2().set_stroke_width(s.brush_widths[1]);
+        brush_wp.setter_3().set_stroke_width(s.brush_widths[2]);
+
+        let shaper_wp = self.overlays().penssidebar().shaper_page().stroke_width_picker();
+        shaper_wp.setter_1().set_stroke_width(s.shaper_widths[0]);
+        shaper_wp.setter_2().set_stroke_width(s.shaper_widths[1]);
+        shaper_wp.setter_3().set_stroke_width(s.shaper_widths[2]);
+
+        let eraser_wp = self.overlays().penssidebar().eraser_page().stroke_width_picker();
+        eraser_wp.setter_1().set_stroke_width(s.eraser_widths[0]);
+        eraser_wp.setter_2().set_stroke_width(s.eraser_widths[1]);
+        eraser_wp.setter_3().set_stroke_width(s.eraser_widths[2]);
+
+        if !s.workspace_list.is_empty() {
+            self.sidebar()
+                .workspacebrowser()
+                .workspacesbar()
+                .load_from_local_vec(&s.workspace_list, s.selected_workspace_index);
+        }
+
+        if let Some(engine_config) = s.engine_config {
+            self.engine_config().load_values(engine_config);
+        }
+        if let Some(doc_preset) = s.document_config_preset {
+            self.imp().document_config_preset.replace(doc_preset);
+        }
+        if let Some(canvas) = self.active_tab_canvas() {
+            let widget_flags = canvas
+                .engine_mut()
+                .install_config(self.engine_config(), env::pkg_data_dir().ok());
+            self.handle_widget_flags(widget_flags, &canvas);
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn save_local_settings(&self) -> anyhow::Result<()> {
+        let path = settings_file_path()?;
+        // Preserve fields managed outside AppWindow (such as `online_server_url`).
+        let mut s = load_from_path(&path);
+
+        s.is_maximized = self.is_maximized();
+        if !s.is_maximized && self.width() > 0 && self.height() > 0 {
+            s.window_width = self.width();
+            s.window_height = self.height();
+        }
+        s.sidebar_show = self.split_view().shows_sidebar();
+        s.color_scheme = match self.app().style_manager().color_scheme() {
+            adw::ColorScheme::Default => "default",
+            adw::ColorScheme::ForceLight => "force-light",
+            adw::ColorScheme::ForceDark => "force-dark",
+            _ => "default",
+        }
+        .to_owned();
+
+        s.autosave = self.autosave();
+        s.autosave_interval_secs = self.autosave_interval_secs();
+        s.righthanded = self.righthanded();
+        s.block_pinch_zoom = self.block_pinch_zoom();
+        s.touch_drawing = self.touch_drawing();
+        s.respect_borders = self.respect_borders();
+        s.lock_pen = self.lock_pen_state(PenMode::Pen);
+        s.lock_eraser = self.lock_pen_state(PenMode::Eraser);
+
+        let sp = self.sidebar().settings_panel();
+        s.show_scrollbars = sp.general_show_scrollbars_row().is_active();
+        s.inertial_scrolling = sp.general_inertial_scrolling_row().is_active();
+        if let Some(picked) = sp.general_regular_cursor_picker().picked() {
+            s.regular_cursor = picked;
+        }
+        if let Some(picked) = sp.general_drawing_cursor_picker().picked() {
+            s.drawing_cursor = picked;
+        }
+        s.show_drawing_cursor = sp.general_show_drawing_cursor_row().is_active();
+
+        let cp = self.overlays().colorpicker();
+        s.active_stroke_color = rgba_to_array(cp.stroke_color());
+        s.active_fill_color = rgba_to_array(cp.fill_color());
+        s.colorpicker_colors = [
+            rgba_to_array(cp.setter_1().color()),
+            rgba_to_array(cp.setter_2().color()),
+            rgba_to_array(cp.setter_3().color()),
+            rgba_to_array(cp.setter_4().color()),
+            rgba_to_array(cp.setter_5().color()),
+            rgba_to_array(cp.setter_6().color()),
+            rgba_to_array(cp.setter_7().color()),
+            rgba_to_array(cp.setter_8().color()),
+            rgba_to_array(cp.setter_9().color()),
+        ];
+
+        let brush_wp = self.overlays().penssidebar().brush_page().stroke_width_picker();
+        s.brush_widths = [
+            brush_wp.setter_1().stroke_width(),
+            brush_wp.setter_2().stroke_width(),
+            brush_wp.setter_3().stroke_width(),
+        ];
+
+        let shaper_wp = self.overlays().penssidebar().shaper_page().stroke_width_picker();
+        s.shaper_widths = [
+            shaper_wp.setter_1().stroke_width(),
+            shaper_wp.setter_2().stroke_width(),
+            shaper_wp.setter_3().stroke_width(),
+        ];
+
+        let eraser_wp = self.overlays().penssidebar().eraser_page().stroke_width_picker();
+        s.eraser_widths = [
+            eraser_wp.setter_1().stroke_width(),
+            eraser_wp.setter_2().stroke_width(),
+            eraser_wp.setter_3().stroke_width(),
+        ];
+
+        let (entries, selected) = self
+            .sidebar()
+            .workspacebrowser()
+            .workspacesbar()
+            .save_to_local_vec();
+        s.workspace_list = entries;
+        s.selected_workspace_index = selected;
+
+        s.engine_config = Some(self.engine_config().read().clone());
+        s.document_config_preset = Some(self.document_config_preset_ref().clone());
+
+        save_to_path(&path, &s)
+    }
+
+    pub(crate) fn setup_periodic_local_save(&self) {
+        if let Some(removed_id) = self
+            .imp()
+            .periodic_configsave_source_id
+            .borrow_mut()
+            .replace(glib::source::timeout_add_seconds_local(
+                Self::PERIODIC_CONFIGSAVE_INTERVAL,
+                clone!(
+                    #[weak(rename_to=appwindow)]
+                    self,
+                    #[upgrade_or]
+                    glib::ControlFlow::Break,
+                    move || {
+                        if let Err(e) = appwindow.save_local_settings() {
+                            error!("Saving local settings in periodic save task failed, Err: {e:?}");
+                        }
+                        glib::ControlFlow::Continue
+                    }
+                ),
+            ))
+        {
+            removed_id.remove();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rnote_compose::penevent::ShortcutKey;
+    use rnote_engine::pens::PenStyle;
+    use rnote_engine::pens::shortcuts::{ShortcutAction, ShortcutMode};
+
+    #[test]
+    fn roundtrip_and_preserves_stylus_shortcuts_and_server_url() {
+        let dir = std::env::temp_dir().join(format!("rnote-local-settings-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        let mut engine_cfg = EngineConfig::default();
+        engine_cfg.pens_config.register_shortcut(
+            ShortcutKey::StylusSecondaryButton,
+            ShortcutAction::ChangePenStyle {
+                style: PenStyle::Selector,
+                mode: ShortcutMode::Disabled,
+            },
+        );
+
+        let s = LocalSettings {
+            window_width: 1280,
+            window_height: 800,
+            is_maximized: true,
+            righthanded: false,
+            brush_widths: [1.5, 4.5, 10.0],
+            engine_config: Some(engine_cfg),
+            online_server_url: Some("https://example.org".to_owned()),
+            workspace_list: vec![LocalWorkspaceEntry {
+                dir: "/tmp".to_owned(),
+                icon: "folder-symbolic".to_owned(),
+                color: 12345,
+                name: "Test".to_owned(),
+            }],
+            selected_workspace_index: 0,
+            ..Default::default()
+        };
+
+        save_to_path(&path, &s).unwrap();
+        let loaded = load_from_path(&path);
+
+        assert_eq!(loaded.window_width, 1280);
+        assert_eq!(loaded.window_height, 800);
+        assert!(loaded.is_maximized);
+        assert!(!loaded.righthanded);
+        assert_eq!(loaded.brush_widths, [1.5, 4.5, 10.0]);
+        assert_eq!(loaded.online_server_url.as_deref(), Some("https://example.org"));
+        assert_eq!(loaded.workspace_list, s.workspace_list);
+        assert_eq!(
+            loaded
+                .engine_config
+                .unwrap()
+                .pens_config
+                .get_shortcut_action(ShortcutKey::StylusSecondaryButton),
+            Some(ShortcutAction::ChangePenStyle {
+                style: PenStyle::Selector,
+                mode: ShortcutMode::Disabled,
+            })
+        );
+
+        // Corrupt file falls back cleanly to defaults without panicking.
+        fs::write(&path, b"{not json").unwrap();
+        let fallback = load_from_path(&path);
+        assert_eq!(fallback.color_scheme, "default");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -35,7 +35,7 @@ glib::wrapper! {
 
 impl RnAppWindow {
     const AUTOSAVE_INTERVAL_DEFAULT: u32 = 30;
-    const PERIODIC_CONFIGSAVE_INTERVAL: u32 = 10;
+    pub(crate) const PERIODIC_CONFIGSAVE_INTERVAL: u32 = 10;
 
     pub(crate) fn new(app: &Application) -> Self {
         glib::Object::builder().property("application", app).build()
@@ -271,10 +271,12 @@ impl RnAppWindow {
         self.setup_action_accels();
 
         if !self.app().settings_schema_found() {
-            // Display an error toast if settings schema could not be found
-            self.overlays().dispatch_toast_error(&gettext(
-                "Settings schema is not installed. App settings could not be loaded and won't be saved.",
-            ));
+            // Fall back to local JSON settings (`~/.config/rnote-online/settings.json`)
+            // so preferences persist even when GSettings schema isn't installed.
+            if let Err(e) = self.load_local_settings() {
+                error!("Failed to load local settings, Err: {e:?}");
+            }
+            self.setup_periodic_local_save();
         } else {
             if let Err(e) = self.setup_settings_binds() {
                 error!("Failed to setup settings binds, Err: {e:?}");
@@ -314,6 +316,8 @@ impl RnAppWindow {
             if let Err(e) = self.save_to_settings() {
                 error!("Failed to save appwindow to settings, Err: {e:?}");
             }
+        } else if let Err(e) = self.save_local_settings() {
+            error!("Failed to save appwindow to local settings, Err: {e:?}");
         }
 
         // Closing the state tasks channel receiver for all tabs

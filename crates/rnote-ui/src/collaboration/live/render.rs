@@ -1,18 +1,29 @@
 use super::super::ws_proto::Tool;
 use super::{LASER_LIFE, Mode, Point, Preview, RnCanvas};
 use gtk4::{prelude::*, subclass::prelude::*};
+use p2d::bounding_volume::{Aabb, BoundingVolume};
+use p2d::math::Vector2;
+use rnote_compose::ext::AabbExt;
 use rnote_engine::ext::GrapheneRectExt;
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
 
-const DEFAULT_LOCAL_LASER_RGBA: [f64; 4] = [0xDC as f64 / 255.0, 0x47 as f64 / 255.0, 0x65 as f64 / 255.0, 1.0];
+const DEFAULT_LOCAL_LASER_RGBA: [f64; 4] = [
+    0xDC as f64 / 255.0,
+    0x47 as f64 / 255.0,
+    0x65 as f64 / 255.0,
+    1.0,
+];
 
 pub(crate) fn tick(canvas: &RnCanvas) {
     let mut slot = canvas.imp().online_session.borrow_mut();
     let Some(session) = slot.as_mut() else { return };
     let live = &mut session.live;
+    if live.local_laser.is_empty() && live.overlays.is_empty() {
+        return;
+    }
     let now = Instant::now();
     let mut redraw = !live.local_laser.is_empty();
     expire_laser(&mut live.local_laser, now);
@@ -61,8 +72,55 @@ fn quad_to_cubic_controls(q0: [f64; 2], q1: [f64; 2], q2: [f64; 2]) -> ([f64; 2]
     (c1, c2)
 }
 
+#[inline]
+fn merge_bounds(acc: &mut Option<Aabb>, rect: Aabb) {
+    match acc {
+        Some(existing) => existing.merge(&rect),
+        None => *acc = Some(rect),
+    }
+}
+
+#[inline]
+fn doc_rect_to_surface(
+    mins: Vector2,
+    maxs: Vector2,
+    offset: Vector2,
+    zoom: f64,
+    pad_left: f64,
+    pad_top: f64,
+    pad_right: f64,
+    pad_bottom: f64,
+) -> Aabb {
+    Aabb::new_positive(
+        Vector2::new(
+            mins.x * zoom - offset.x - pad_left,
+            mins.y * zoom - offset.y - pad_top,
+        ),
+        Vector2::new(
+            maxs.x * zoom - offset.x + pad_right,
+            maxs.y * zoom - offset.y + pad_bottom,
+        ),
+    )
+}
+
+fn trail_doc_bounds(trail: &VecDeque<(Point, Instant)>) -> Option<(Vector2, Vector2)> {
+    let mut iter = trail.iter();
+    let &([x0, y0, _], _) = iter.next()?;
+    let mut min_x = x0;
+    let mut min_y = y0;
+    let mut max_x = x0;
+    let mut max_y = y0;
+    for &([x, y, _], _) in iter {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    Some((Vector2::new(min_x, min_y), Vector2::new(max_x, max_y)))
+}
+
 /// Draw a live ink preview with local quadratic midpoint Bézier smoothing.
-/// Highlighters render in a single path with `cairo::Operator::Multiply` to avoid joint overlap.
+/// Batches consecutive segments with similar pressure width into fewer `cx.stroke()` calls.
 fn draw_preview(cx: &cairo::Context, preview: &Preview) -> Result<(), cairo::Error> {
     let pts = &preview.points;
     if pts.is_empty() {
@@ -128,14 +186,15 @@ fn draw_preview(cx: &cairo::Context, preview: &Preview) -> Result<(), cairo::Err
             cx.stroke()?;
         }
         _ => {
+            // Batch consecutive Bézier segments whose width differs by < 0.25 doc units
+            // so mouse strokes (constant pressure) render in 1 single Cairo stroke() call.
+            const WIDTH_BATCH_EPS: f64 = 0.25;
             let m0 = [(pts[0][0] + pts[1][0]) * 0.5, (pts[0][1] + pts[1][1]) * 0.5];
-            cx.set_line_width(stroke_width_for_pressure(
-                preview.width,
-                (pts[0][2] + pts[1][2]) * 0.5,
-            ));
+            let mut batch_width =
+                stroke_width_for_pressure(preview.width, (pts[0][2] + pts[1][2]) * 0.5);
+            cx.set_line_width(batch_width);
             cx.move_to(pts[0][0], pts[0][1]);
             cx.line_to(m0[0], m0[1]);
-            cx.stroke()?;
 
             let mut prev_mid = m0;
             for i in 1..(pts.len() - 1) {
@@ -146,20 +205,25 @@ fn draw_preview(cx: &cairo::Context, preview: &Preview) -> Result<(), cairo::Err
                 ];
                 let (c1, c2) = quad_to_cubic_controls(prev_mid, ctrl, next_mid);
                 let smooth_p = 0.25 * pts[i - 1][2] + 0.5 * pts[i][2] + 0.25 * pts[i + 1][2];
-                cx.set_line_width(stroke_width_for_pressure(preview.width, smooth_p));
-                cx.move_to(prev_mid[0], prev_mid[1]);
+                let seg_width = stroke_width_for_pressure(preview.width, smooth_p);
+                if (seg_width - batch_width).abs() >= WIDTH_BATCH_EPS {
+                    cx.stroke()?;
+                    batch_width = seg_width;
+                    cx.set_line_width(batch_width);
+                    cx.move_to(prev_mid[0], prev_mid[1]);
+                }
                 cx.curve_to(c1[0], c1[1], c2[0], c2[1], next_mid[0], next_mid[1]);
-                cx.stroke()?;
                 prev_mid = next_mid;
             }
 
             let last = pts[pts.len() - 1];
             let prev = pts[pts.len() - 2];
-            cx.set_line_width(stroke_width_for_pressure(
-                preview.width,
-                (prev[2] + last[2]) * 0.5,
-            ));
-            cx.move_to(prev_mid[0], prev_mid[1]);
+            let end_width = stroke_width_for_pressure(preview.width, (prev[2] + last[2]) * 0.5);
+            if (end_width - batch_width).abs() >= WIDTH_BATCH_EPS {
+                cx.stroke()?;
+                cx.set_line_width(end_width);
+                cx.move_to(prev_mid[0], prev_mid[1]);
+            }
             cx.line_to(last[0], last[1]);
             cx.stroke()?;
         }
@@ -215,23 +279,136 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
     if live.overlays.is_empty() && live.local_laser.is_empty() {
         return Ok(());
     }
+
     let now = Instant::now();
     let engine = canvas.engine_ref();
     let camera = &engine.camera;
     let zoom = camera.total_zoom();
-    snapshot.save();
-    snapshot.transform(Some(&camera.transform_for_gtk_snapshot()));
-    let cx = snapshot.append_cairo(&gtk4::graphene::Rect::from_p2d_aabb(camera.viewport()));
-    snapshot.restore();
-    cx.set_line_cap(cairo::LineCap::Round);
-    cx.set_line_join(cairo::LineJoin::Round);
+    let offset = camera.offset();
+    let surface_size = camera.size();
+    if surface_size.x <= 0.0 || surface_size.y <= 0.0 {
+        return Ok(());
+    }
+    let surface_bounds = Aabb::new_positive(Vector2::ZERO, surface_size);
     let durable = session.state.borrow();
+
+    // First compute the tight surface-space dirty bounding box of actually visible overlays.
+    // Avoids allocating a full-screen Cairo surface every frame (and skips Cairo completely
+    // when remote peers are idle/faded/offscreen).
+    let mut dirty_surface: Option<Aabb> = None;
+
     for peer in &live.peers {
         let Some(overlay) = live.overlays.get(&peer.client) else {
             continue;
         };
         for (id, preview) in &overlay.previews {
-            if durable.contains_durable_id(id) {
+            if durable.contains_durable_id(id) || preview.points.is_empty() {
+                continue;
+            }
+            let pad = (preview.width * zoom).max(4.0) + 4.0;
+            let rect = doc_rect_to_surface(
+                Vector2::new(preview.bounds[0], preview.bounds[1]),
+                Vector2::new(preview.bounds[2], preview.bounds[3]),
+                offset,
+                zoom,
+                pad,
+                pad,
+                pad,
+                pad,
+            );
+            if let Some(clipped) = rect.intersection(&surface_bounds) {
+                merge_bounds(&mut dirty_surface, clipped);
+            }
+        }
+        if let Some((_, [x0, y0, x1, y1], _)) = overlay.activity {
+            let rect = doc_rect_to_surface(
+                Vector2::new(x0, y0),
+                Vector2::new(x1, y1),
+                offset,
+                zoom,
+                6.0,
+                22.0,
+                220.0,
+                6.0,
+            );
+            if let Some(clipped) = rect.intersection(&surface_bounds) {
+                merge_bounds(&mut dirty_surface, clipped);
+            }
+        }
+        if let Some((mins, maxs)) = trail_doc_bounds(&overlay.laser) {
+            let rect = doc_rect_to_surface(mins, maxs, offset, zoom, 8.0, 8.0, 8.0, 8.0);
+            if let Some(clipped) = rect.intersection(&surface_bounds) {
+                merge_bounds(&mut dirty_surface, clipped);
+            }
+        }
+        if let Some(cursor) = overlay.cursor.as_ref()
+            && let Some(([x, y], _)) = cursor.sample(now)
+        {
+            let rect = doc_rect_to_surface(
+                Vector2::new(x, y),
+                Vector2::new(x, y),
+                offset,
+                zoom,
+                16.0,
+                16.0,
+                260.0,
+                44.0,
+            );
+            if let Some(clipped) = rect.intersection(&surface_bounds) {
+                merge_bounds(&mut dirty_surface, clipped);
+            }
+        }
+    }
+
+    if let Some((mins, maxs)) = trail_doc_bounds(&live.local_laser) {
+        let rect = doc_rect_to_surface(mins, maxs, offset, zoom, 8.0, 8.0, 8.0, 8.0);
+        if let Some(clipped) = rect.intersection(&surface_bounds) {
+            merge_bounds(&mut dirty_surface, clipped);
+        }
+    }
+
+    let Some(mut bounds_on_surface) = dirty_surface else {
+        return Ok(());
+    };
+    bounds_on_surface = bounds_on_surface.ceil();
+    bounds_on_surface.ensure_positive();
+    let extents = bounds_on_surface.extents();
+    if extents.x <= 0.0 || extents.y <= 0.0 {
+        return Ok(());
+    }
+
+    // IMPORTANT: Never wrap `snapshot.append_cairo` in `snapshot.transform(camera_transform)`!
+    // GTK4's `gtk_snapshot_append_cairo` applies scale+translate in the wrong order when
+    // zoom != 1.0, shifting Cairo drawings by `-offset * (zoom - 1)` relative to GSK nodes.
+    // Match `DrawableOnDoc::draw_on_doc_to_gtk_snapshot`: append in surface coords and apply
+    // the camera transform directly on the Cairo context (`translate(-offset)` then `scale(zoom)`).
+    snapshot.save();
+    let cx = snapshot.append_cairo(&gtk4::graphene::Rect::from_p2d_aabb(bounds_on_surface));
+    cx.translate(-offset.x, -offset.y);
+    cx.scale(zoom, zoom);
+    cx.set_line_cap(cairo::LineCap::Round);
+    cx.set_line_join(cairo::LineJoin::Round);
+
+    for peer in &live.peers {
+        let Some(overlay) = live.overlays.get(&peer.client) else {
+            continue;
+        };
+        for (id, preview) in &overlay.previews {
+            if durable.contains_durable_id(id) || preview.points.is_empty() {
+                continue;
+            }
+            let pad = (preview.width * zoom).max(4.0) + 4.0;
+            let rect = doc_rect_to_surface(
+                Vector2::new(preview.bounds[0], preview.bounds[1]),
+                Vector2::new(preview.bounds[2], preview.bounds[3]),
+                offset,
+                zoom,
+                pad,
+                pad,
+                pad,
+                pad,
+            );
+            if !rect.intersects(&bounds_on_surface) {
                 continue;
             }
             draw_preview(&cx, preview)?;
@@ -251,7 +428,9 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
             };
             cx.show_text(&format!("{} · {activity}", peer.name))?;
         }
-        laser(&cx, &overlay.laser, peer.rgba, zoom, now)?;
+        if !overlay.laser.is_empty() {
+            laser(&cx, &overlay.laser, peer.rgba, zoom, now)?;
+        }
         if let Some(cursor) = overlay.cursor.as_ref()
             && let Some(([x, y], alpha)) = cursor.sample(now)
         {
@@ -295,11 +474,16 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
             cx.restore()?;
         }
     }
-    let local_rgba = live
-        .peers
-        .iter()
-        .find(|p| p.client == live.client)
-        .map_or(DEFAULT_LOCAL_LASER_RGBA, |p| p.rgba);
-    laser(&cx, &live.local_laser, local_rgba, zoom, now)?;
+
+    if !live.local_laser.is_empty() {
+        let local_rgba = live
+            .peers
+            .iter()
+            .find(|p| p.client == live.client)
+            .map_or(DEFAULT_LOCAL_LASER_RGBA, |p| p.rgba);
+        laser(&cx, &live.local_laser, local_rgba, zoom, now)?;
+    }
+
+    snapshot.restore();
     Ok(())
 }

@@ -8,6 +8,7 @@ import json
 import math
 import os
 import secrets
+import shutil
 import sys
 import time
 import zlib
@@ -24,6 +25,11 @@ MAX_STROKES = 20_000
 MAX_ROOMS = 100
 MAX_PEERS = 32
 MAX_STATE_BYTES = 24 * 1024 * 1024
+MAX_BLOB_BYTES = 16 * 1024 * 1024
+MAX_ROOM_BLOBS_BYTES = 128 * 1024 * 1024
+MAX_ROOM_BLOBS = 512
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_JPEG_MAGIC = b"\xff\xd8\xff"
 MAX_LOG_BYTES = 32 * 1024 * 1024
 REQUEST_MAX_BYTES = MAX_STATE_BYTES + 1024 * 1024
 GZIP_MIN_BYTES = 4096
@@ -84,6 +90,9 @@ class Room:
     snapshot_cache_plain: bytes | None = None
     snapshot_cache_gzip: bytes | None = None
     active_waiters: set[str] = field(default_factory=set)
+    blobs: dict[str, bytes] = field(default_factory=dict)
+    blobs_bytes: int = 0
+    blob_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     live: LiveRoom = field(default_factory=LiveRoom)
     ws: WsRoom = field(default_factory=WsRoom)
 
@@ -275,6 +284,11 @@ def validate_strokes(strokes):
         stroke_kind, stroke_body = next(iter(stroke_val.items()))
         if stroke_kind not in VALID_STROKE_VARIANTS or not isinstance(stroke_body, dict):
             raise web.HTTPBadRequest(text="Invalid stroke structure")
+        if stroke_kind == "bitmapimage":
+            image = stroke_body.get("image")
+            if isinstance(image, dict) and "blob" in image and image["blob"] is not None:
+                if not _is_valid_blob_id(image["blob"]):
+                    raise web.HTTPBadRequest(text="Invalid blob id")
         layer_val = value["layer"]
         if isinstance(layer_val, str):
             if layer_val not in VALID_LAYER_STRINGS:
@@ -300,6 +314,95 @@ def _is_valid_room_token(token: str) -> bool:
         32 <= len(token) <= 100
         and all(ch.isalnum() or ch in "-_" for ch in token)
     )
+
+
+def _is_valid_blob_id(blob_id: str) -> bool:
+    return (
+        isinstance(blob_id, str)
+        and len(blob_id) == 64
+        and all(ch in "0123456789abcdef" for ch in blob_id)
+    )
+
+
+def _detect_blob_content_type(data: bytes) -> str | None:
+    if data.startswith(_PNG_MAGIC):
+        return "image/png"
+    if data.startswith(_JPEG_MAGIC):
+        return "image/jpeg"
+    return None
+
+
+def _room_blobs_dir(state_dir: Path, token: str) -> Path:
+    return state_dir / f"{token}.blobs"
+
+
+def _save_blob_file(state_dir: Path, token: str, blob_id: str, data: bytes) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    blobs_dir = _room_blobs_dir(state_dir, token)
+    blobs_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(blobs_dir, 0o700)
+    except OSError:
+        pass
+    target = blobs_dir / blob_id
+    tmp = blobs_dir / f"{blob_id}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, target)
+
+
+def _load_room_blobs_from_dir(state_dir: Path, token: str) -> tuple[dict[str, bytes], int]:
+    blobs: dict[str, bytes] = {}
+    blobs_bytes = 0
+    blobs_dir = _room_blobs_dir(state_dir, token)
+    if not blobs_dir.is_dir():
+        return blobs, blobs_bytes
+    for path in sorted(blobs_dir.iterdir()):
+        blob_id = path.name
+        if not _is_valid_blob_id(blob_id):
+            continue
+        if len(blobs) >= MAX_ROOM_BLOBS:
+            break
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            stat_size = path.stat().st_size
+            if (
+                stat_size == 0
+                or stat_size > MAX_BLOB_BYTES
+                or blobs_bytes + stat_size > MAX_ROOM_BLOBS_BYTES
+            ):
+                continue
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if (
+            not data
+            or len(data) > MAX_BLOB_BYTES
+            or blobs_bytes + len(data) > MAX_ROOM_BLOBS_BYTES
+        ):
+            continue
+        if _detect_blob_content_type(data) is None:
+            continue
+        if hashlib.sha256(data).hexdigest() != blob_id:
+            continue
+        blobs[blob_id] = data
+        blobs_bytes += len(data)
+    return blobs, blobs_bytes
+
+
+def _delete_room_blobs_dir(state_dir: Path, token: str) -> None:
+    shutil.rmtree(_room_blobs_dir(state_dir, token), ignore_errors=True)
 
 
 def _save_room_file(state_dir: Path, token: str, body: bytes) -> None:
@@ -382,6 +485,7 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
                 continue
             if now_wall - updated_at > TTL:
                 path.unlink(missing_ok=True)
+                _delete_room_blobs_dir(state_dir, token)
                 continue
             document = data.get("document")
             strokes = data.get("strokes")
@@ -400,6 +504,7 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
             doc_bytes = len(doc_raw)
             if doc_bytes + strokes_bytes > MAX_STATE_BYTES:
                 continue
+            blobs, blobs_bytes = _load_room_blobs_from_dir(state_dir, token)
             age = max(0.0, now_wall - updated_at)
             rooms[token] = Room(
                 document_raw=doc_raw,
@@ -412,6 +517,8 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
                 updated_at=updated_at,
                 saved_updated_at=updated_at,
                 dirty=False,
+                blobs=blobs,
+                blobs_bytes=blobs_bytes,
             )
         except Exception:
             continue
@@ -858,6 +965,105 @@ async def exchange_live(request):
     return await json_response(request, reply)
 
 
+async def put_blob(request):
+    token = request.match_info["room"]
+    room = get_room(request)
+    blob_id = request.match_info["blob"]
+    if not _is_valid_blob_id(blob_id):
+        raise web.HTTPBadRequest(text="Invalid blob id")
+    if request.content_length is not None and request.content_length > MAX_BLOB_BYTES:
+        raise web.HTTPRequestEntityTooLarge(
+            max_size=MAX_BLOB_BYTES, actual_size=request.content_length
+        )
+    body = bytearray()
+    chunk_size = min(64 * 1024, MAX_BLOB_BYTES + 1)
+    async for chunk in request.content.iter_chunked(chunk_size):
+        if len(body) + len(chunk) > MAX_BLOB_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_BLOB_BYTES, actual_size=len(body) + len(chunk)
+            )
+        body.extend(chunk)
+    data = bytes(body)
+    if not data:
+        raise web.HTTPBadRequest(text="Empty blob")
+    if request.app[ROOMS].get(token) is not room:
+        raise web.HTTPNotFound(text="Room not found or expired")
+    content_type = _detect_blob_content_type(data)
+    if content_type is None:
+        raise web.HTTPBadRequest(text="Unsupported blob format")
+    if len(data) >= 64 * 1024:
+        actual_id = await asyncio.to_thread(lambda b: hashlib.sha256(b).hexdigest(), data)
+        if request.app[ROOMS].get(token) is not room:
+            raise web.HTTPNotFound(text="Room not found or expired")
+    else:
+        actual_id = hashlib.sha256(data).hexdigest()
+    if actual_id != blob_id:
+        raise web.HTTPBadRequest(text="Blob hash mismatch")
+    if blob_id in room.blobs:
+        room.touched = time.monotonic()
+        room.updated_at = time.time()
+        return await json_response(
+            request,
+            {"blob": blob_id, "size": len(data), "duplicate": True},
+            status=200,
+        )
+    if len(room.blobs) >= MAX_ROOM_BLOBS:
+        raise web.HTTPRequestEntityTooLarge(
+            max_size=MAX_ROOM_BLOBS, actual_size=len(room.blobs) + 1
+        )
+    if room.blobs_bytes + len(data) > MAX_ROOM_BLOBS_BYTES:
+        raise web.HTTPRequestEntityTooLarge(
+            max_size=MAX_ROOM_BLOBS_BYTES, actual_size=room.blobs_bytes + len(data)
+        )
+    room.blobs[blob_id] = data
+    room.blobs_bytes += len(data)
+    room.touched = time.monotonic()
+    room.updated_at = time.time()
+    state_dir = request.app[STATE_DIR]
+    if state_dir is not None:
+        async with room.blob_lock:
+            if request.app[ROOMS].get(token) is room and blob_id in room.blobs:
+                try:
+                    await asyncio.to_thread(_save_blob_file, state_dir, token, blob_id, data)
+                except OSError:
+                    pass
+    return await json_response(
+        request,
+        {"blob": blob_id, "size": len(data), "duplicate": False},
+        status=201,
+    )
+
+
+async def head_blob(request):
+    room = get_room(request)
+    blob_id = request.match_info["blob"]
+    if not _is_valid_blob_id(blob_id):
+        raise web.HTTPBadRequest(text="Invalid blob id")
+    data = room.blobs.get(blob_id)
+    if data is None:
+        raise web.HTTPNotFound(text="Blob not found")
+    content_type = _detect_blob_content_type(data) or "application/octet-stream"
+    return web.Response(
+        status=200,
+        headers={
+            "Content-Type": content_type,
+            "Content-Length": str(len(data)),
+        },
+    )
+
+
+async def get_blob(request):
+    room = get_room(request)
+    blob_id = request.match_info["blob"]
+    if not _is_valid_blob_id(blob_id):
+        raise web.HTTPBadRequest(text="Invalid blob id")
+    data = room.blobs.get(blob_id)
+    if data is None:
+        raise web.HTTPNotFound(text="Blob not found")
+    content_type = _detect_blob_content_type(data) or "application/octet-stream"
+    return web.Response(body=data, status=200, content_type=content_type)
+
+
 @web.middleware
 async def security_headers(request, handler):
     response = await handler(request)
@@ -892,6 +1098,8 @@ async def cleanup(app):
                     if state_dir is not None:
                         async with room.disk_lock:
                             await asyncio.to_thread(_delete_room_file, state_dir, key)
+                        async with room.blob_lock:
+                            await asyncio.to_thread(_delete_room_blobs_dir, state_dir, key)
                     async with room.notify:
                         room.notify.notify_all()
 
@@ -944,6 +1152,9 @@ def make_app(state_dir: Path | str | None = None):
     app.router.add_post("/rooms/{room}/events", exchange)
     app.router.add_post("/rooms/{room}/live", exchange_live)
     app.router.add_get("/rooms/{room}/ws", make_ws_handler(sys.modules[__name__]))
+    app.router.add_put("/rooms/{room}/blobs/{blob}", put_blob)
+    app.router.add_head("/rooms/{room}/blobs/{blob}", head_blob)
+    app.router.add_get("/rooms/{room}/blobs/{blob}", get_blob, allow_head=False)
     app.cleanup_ctx.append(cleanup)
     return app
 

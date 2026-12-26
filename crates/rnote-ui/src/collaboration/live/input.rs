@@ -110,14 +110,17 @@ pub(crate) fn pointer(canvas: &RnCanvas, element: Element, state: PenState) -> b
     if !point.iter().all(|v| v.is_finite()) {
         return false;
     }
-    let engine = canvas.engine_ref();
-    let tool = detect_tool(canvas, &engine, live);
-    if live.local_tool != tool {
-        live.local_tool = tool;
+    let moved_enough = live
+        .cursor
+        .is_none_or(|p| (p[0] - point[0]).abs() >= 0.25 || (p[1] - point[1]).abs() >= 0.25);
+    if moved_enough {
+        let was_clean = !live.cursor_dirty;
         live.cursor_dirty = true;
+        live.cursor = Some(point);
+        if was_clean {
+            live.notify_live_wakeup();
+        }
     }
-    live.cursor_dirty |= !live.cursor.is_some_and(|p| p[..2] == point[..2]);
-    live.cursor = Some(point);
     if live.laser_held || live.laser_drag {
         live.laser_drag = state == PenState::Down;
         live.record_laser_sample(point);
@@ -125,7 +128,9 @@ pub(crate) fn pointer(canvas: &RnCanvas, element: Element, state: PenState) -> b
         canvas.queue_draw();
         return true;
     }
-    if state == PenState::Down && engine.is_laser_tool() {
+    // Avoid walking the GTK widget tree (`canvas.root()`) or locking `engine_config` on every
+    // high-frequency motion sample; tool detection runs lazily in `flush_ws`.
+    if state == PenState::Down && canvas.engine_ref().is_laser_tool() {
         live.record_laser_sample(point);
     }
     false
@@ -159,7 +164,7 @@ pub(crate) fn brush_sample(canvas: &RnCanvas, element: Element, state: PenState,
             let was_cancelled = cancel || state != PenState::Up;
             live.finish_brush(was_cancelled);
             if !was_cancelled {
-                live.notify_durable_wakeup();
+                live.mark_store_dirty(true);
             }
         }
     }
@@ -198,6 +203,7 @@ pub(crate) fn brush_sample(canvas: &RnCanvas, element: Element, state: PenState,
             if let Some(frame) = active.ws_begin_frame() {
                 live.send_ws_immediate(frame);
             }
+            live.notify_live_wakeup();
         } else {
             live.queue(Event::Begin {
                 id,

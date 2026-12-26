@@ -286,6 +286,56 @@ impl RnWorkspacesBar {
         self.select_workspace_by_index(selected_workspace_index);
     }
 
+    pub(crate) fn save_to_local_vec(
+        &self,
+    ) -> (Vec<crate::localsettings::LocalWorkspaceEntry>, u32) {
+        use rnote_engine::ext::GdkRGBAExt;
+        let entries = self
+            .imp()
+            .workspace_list
+            .to_vec()
+            .into_iter()
+            .map(|entry| crate::localsettings::LocalWorkspaceEntry {
+                dir: entry.dir(),
+                icon: entry.icon(),
+                color: entry.color().into_compose_color().into(),
+                name: entry.name(),
+            })
+            .collect();
+        (entries, self.selected_workspace_index().unwrap_or(0))
+    }
+
+    pub(crate) fn load_from_local_vec(
+        &self,
+        entries: &[crate::localsettings::LocalWorkspaceEntry],
+        selected_workspace_index: u32,
+    ) {
+        use rnote_engine::ext::GdkRGBAExt;
+        let list = RnWorkspaceList::new();
+        for data in entries {
+            let entry = RnWorkspaceListEntry::default();
+            entry.set_dir(data.dir.clone());
+            entry.set_icon(data.icon.clone());
+            entry.set_color(gdk::RGBA::from_compose_color(rnote_compose::Color::from(
+                data.color,
+            )));
+            entry.set_name(data.name.clone());
+            if !cfg!(target_os = "windows")
+                && let Err(err) = entry.ensure_dir()
+            {
+                warn!(
+                    dir = entry.dir(),
+                    name = entry.name(),
+                    ?err,
+                    "Failed to ensure dir",
+                );
+            }
+            list.push(entry);
+        }
+        self.imp().workspace_list.replace_self(list);
+        self.select_workspace_by_index(selected_workspace_index);
+    }
+
     pub(crate) fn init(&self, appwindow: &RnAppWindow) {
         self.setup_actions(appwindow);
 

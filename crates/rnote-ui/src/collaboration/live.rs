@@ -219,12 +219,23 @@ struct Poll<'a> {
 #[derive(Debug)]
 struct Preview {
     points: Vec<Point>,
+    bounds: [f64; 4],
     last_x10: i64,
     last_y10: i64,
     width: f64,
     rgba: [f64; 4],
     highlighter: bool,
     updated: Instant,
+}
+
+impl Preview {
+    #[inline]
+    fn extend_bounds(&mut self, x: f64, y: f64) {
+        self.bounds[0] = self.bounds[0].min(x);
+        self.bounds[1] = self.bounds[1].min(y);
+        self.bounds[2] = self.bounds[2].max(x);
+        self.bounds[3] = self.bounds[3].max(y);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -241,6 +252,9 @@ pub(super) struct Live {
     ws_mode: bool,
     ws_tx: Option<WsHandle>,
     durable_wakeup: Option<smol::channel::Sender<()>>,
+    live_wakeup: Option<smol::channel::Sender<()>>,
+    store_dirty: bool,
+    last_tool_check: Option<Instant>,
     reconnecting: bool,
     peers: Vec<Peer>,
     peer_id_map: BTreeMap<u16, String>,
@@ -426,10 +440,12 @@ impl Live {
         &mut self,
         client: String,
         durable_wakeup: smol::channel::Sender<()>,
+        live_wakeup: smol::channel::Sender<()>,
     ) {
         self.client = client;
         self.ws_mode = true;
         self.durable_wakeup = Some(durable_wakeup);
+        self.live_wakeup = Some(live_wakeup);
     }
 
     pub(super) fn set_client(&mut self, client: String) {
@@ -465,6 +481,10 @@ impl Live {
             let _ = wake.try_send(());
             wake.close();
         }
+        if let Some(wake) = self.live_wakeup.take() {
+            let _ = wake.try_send(());
+            wake.close();
+        }
     }
 
     pub(super) fn switch_to_http_fallback(&mut self) {
@@ -482,6 +502,23 @@ impl Live {
         if let Some(wake) = &self.durable_wakeup {
             let _ = wake.try_send(());
         }
+    }
+
+    pub(super) fn notify_live_wakeup(&self) {
+        if let Some(wake) = &self.live_wakeup {
+            let _ = wake.try_send(());
+        }
+    }
+
+    pub(super) fn mark_store_dirty(&mut self, wake_now: bool) {
+        self.store_dirty = true;
+        if wake_now {
+            self.notify_durable_wakeup();
+        }
+    }
+
+    pub(super) fn take_store_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.store_dirty)
     }
 
     pub(super) fn has_ws_pending(&self) -> bool {
@@ -615,6 +652,7 @@ impl Live {
                     id,
                     Preview {
                         points: vec![[x, y, decode_pressure(p)]],
+                        bounds: [x, y, x, y],
                         last_x10: quantize10(x),
                         last_y10: quantize10(y),
                         width: width as f64,
@@ -641,11 +679,10 @@ impl Live {
                     for (dx10, dy10, p) in deltas.into_iter().take(512) {
                         preview.last_x10 = preview.last_x10.saturating_add(dx10 as i64);
                         preview.last_y10 = preview.last_y10.saturating_add(dy10 as i64);
-                        preview.points.push([
-                            preview.last_x10 as f64 / 10.0,
-                            preview.last_y10 as f64 / 10.0,
-                            decode_pressure(p),
-                        ]);
+                        let px = preview.last_x10 as f64 / 10.0;
+                        let py = preview.last_y10 as f64 / 10.0;
+                        preview.extend_bounds(px, py);
+                        preview.points.push([px, py, decode_pressure(p)]);
                     }
                     preview.updated = now;
                 }
@@ -662,6 +699,7 @@ impl Live {
                     for (x, y, p) in points.into_iter().take(512) {
                         preview.last_x10 = quantize10(x);
                         preview.last_y10 = quantize10(y);
+                        preview.extend_bounds(x, y);
                         preview.points.push([x, y, decode_pressure(p)]);
                     }
                     preview.updated = now;
@@ -721,11 +759,17 @@ impl Live {
             self.finish_brush(true);
         }
 
-        let tool = input::detect_tool(canvas, &engine, self);
-        if tool != self.local_tool {
-            self.local_tool = tool;
-            if self.cursor.is_some() {
-                self.cursor_dirty = true;
+        let check_tool = self
+            .last_tool_check
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
+        if check_tool {
+            self.last_tool_check = Some(Instant::now());
+            let tool = input::detect_tool(canvas, &engine, self);
+            if tool != self.local_tool {
+                self.local_tool = tool;
+                if self.cursor.is_some() {
+                    self.cursor_dirty = true;
+                }
             }
         }
 
@@ -949,6 +993,7 @@ impl Live {
                         id,
                         Preview {
                             points: vec![[x, y, p]],
+                            bounds: [x, y, x, y],
                             last_x10: quantize10(x),
                             last_y10: quantize10(y),
                             width,
@@ -971,6 +1016,7 @@ impl Live {
                         for pt in points.into_iter().take(256) {
                             preview.last_x10 = quantize10(pt[0]);
                             preview.last_y10 = quantize10(pt[1]);
+                            preview.extend_bounds(pt[0], pt[1]);
                             preview.points.push(pt);
                         }
                         preview.updated = now;
@@ -1003,6 +1049,14 @@ impl Live {
         }
         redraw |= self.prune_stale_and_durable(state);
         (roster_changed, redraw, moved)
+    }
+}
+
+pub(crate) fn on_store_modified(canvas: &RnCanvas) {
+    if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
+        let drawing = canvas.imp().online_pointer_down.get()
+            || canvas.engine_ref().active_brush().is_some();
+        session.live.mark_store_dirty(!drawing);
     }
 }
 

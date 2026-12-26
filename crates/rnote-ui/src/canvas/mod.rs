@@ -912,6 +912,9 @@ impl RnCanvas {
 
     #[allow(unused)]
     pub(super) fn emit_handle_widget_flags(&self, widget_flags: WidgetFlags) {
+        if widget_flags.store_modified {
+            crate::collaboration::live::on_store_modified(self);
+        }
         self.emit_by_name::<()>(
             "handle-widget-flags",
             &[&WidgetFlagsBoxed::from(widget_flags)],

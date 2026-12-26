@@ -473,18 +473,7 @@ mod imp {
                         mouse_drag_start,
                         #[weak(rename_to=canvaswrapper)]
                         obj,
-                        move |gesture, _, _| {
-                            // Stylus hover can trigger button events; ignore pan without pressure.
-                            if let Some(event) = gesture.current_event()
-                                && event.device_tool().is_some()
-                            {
-                                let pressure = event.axis(gdk::AxisUse::Pressure);
-                                if pressure.is_some_and(|p| p <= 0.0) {
-                                    gesture.set_state(EventSequenceState::Denied);
-                                    return;
-                                }
-                            }
-
+                        move |_gesture, _, _| {
                             mouse_drag_start
                                 .set(canvaswrapper.canvas().engine_ref().camera.offset());
                         }

@@ -17,6 +17,74 @@ use crate::{
 use adw::subclass::prelude::AdwApplicationImpl;
 use gtk4::{WindowGroup, gio, glib, glib::clone, prelude::*, subclass::prelude::*};
 
+const REQUIRED_SETTINGS_KEYS: &[&str] = &[
+    "window-width",
+    "window-height",
+    "is-maximized",
+    "sidebar-show",
+    "color-scheme",
+    "autosave",
+    "autosave-interval-secs",
+    "righthanded",
+    "block-pinch-zoom",
+    "touch-drawing",
+    "respect-borders",
+    "show-scrollbars",
+    "inertial-scrolling",
+    "regular-cursor",
+    "drawing-cursor",
+    "show-drawing-cursor",
+    "lock-pen",
+    "lock-eraser",
+    "active-stroke-color",
+    "active-fill-color",
+    "colorpicker-color-1",
+    "colorpicker-color-2",
+    "colorpicker-color-3",
+    "colorpicker-color-4",
+    "colorpicker-color-5",
+    "colorpicker-color-6",
+    "colorpicker-color-7",
+    "colorpicker-color-8",
+    "colorpicker-color-9",
+    "brush-width-1",
+    "brush-width-2",
+    "brush-width-3",
+    "shaper-width-1",
+    "shaper-width-2",
+    "shaper-width-3",
+    "eraser-width-1",
+    "eraser-width-2",
+    "eraser-width-3",
+    "selected-workspace-index",
+    "workspace-list",
+    "engine-config",
+    "document-config-preset",
+];
+
+fn lookup_compatible_settings() -> Option<gio::Settings> {
+    let schema_source = gio::SettingsSchemaSource::default()?;
+    let schema = schema_source.lookup(config::APP_ID, true)?;
+    let missing: Vec<&str> = REQUIRED_SETTINGS_KEYS
+        .iter()
+        .copied()
+        .filter(|key| !schema.has_key(key))
+        .collect();
+    if !missing.is_empty() {
+        tracing::warn!(
+            schema_id = config::APP_ID,
+            ?missing,
+            "Installed GSettings schema is missing required keys; falling back to local JSON settings"
+        );
+        return None;
+    }
+    Some(gio::Settings::new_full(
+        &schema,
+        None::<&gio::SettingsBackend>,
+        None,
+    ))
+}
+
 mod imp {
     use super::*;
 
@@ -27,15 +95,9 @@ mod imp {
 
     impl Default for RnApp {
         fn default() -> Self {
-            let app_settings = gio::SettingsSchemaSource::default().and_then(|schema_source| {
-                Some(gio::Settings::new_full(
-                    &schema_source.lookup(config::APP_ID, true)?,
-                    None::<&gio::SettingsBackend>,
-                    None,
-                ))
-            });
-
-            Self { app_settings }
+            Self {
+                app_settings: lookup_compatible_settings(),
+            }
         }
     }
 
