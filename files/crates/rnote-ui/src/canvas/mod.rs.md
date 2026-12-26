@@ -1,0 +1,19 @@
+# `crates/rnote-ui/src/canvas/mod.rs`
+
+## Описание
+Виджет холста `RnCanvas`: хранит `engine`, состояние онлайн-сеанса (`online_session`, `online_pointer_down`), выполняет `snapshot` (включая вызов `collaboration::live::draw`), батчинг задач движка (`MAX_ENGINE_TASK_BATCH = 64`), тик анимации live-оверлеев (`live::tick`) и публикацию `WidgetFlags` (`emit_handle_widget_flags`).
+
+## Что уже реализовано
+- Батчинг `EngineTask` на UI-потоке (`MAX_ENGINE_TASK_BATCH = 64`).
+- Интеграция live-оверлеев поверх `draw_to_gtk_snapshot` и покадровый тик `live::tick`.
+- Методы `is_online()` и `emit_handle_widget_flags()`.
+
+## Выявленные недостатки и проблемы
+- Критичных проблем в самом `canvas/mod.rs` не выявлено.
+- При большом количестве видимых штрихов на кадр отрисовка упирается в архитектуру рендера без тайлового кэша (см. `engine/rendering.rs.md`).
+
+## История изменений
+- *2026-12-26:* Зафиксировано исходное состояние файла в `dev` (`ffe21d80`).
+
+## Что осталось исправить
+- [ ] Отслеживать нагрузку UI-потока при интеграции `live::tick` и `EngineTask` в нагруженных комнатах (5–10 участников).
