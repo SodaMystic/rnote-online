@@ -17,6 +17,7 @@
 - *2026-12-26:* Создан модуль `localsettings.rs`, подключён в `appwindow/mod.rs`, `workspacesbar/mod.rs`, `collaboration.rs`, `main.rs` и `meson.build`.
 - *2026-12-27 (Никнеймы и цвет курсора):* Добавлены поля `online_nickname`, `online_cursor_color` и хелперы `load_online_nickname` / `save_online_nickname` / `load_online_cursor_color` / `save_online_cursor_color` для сохранения между запусками (пустое значение / «Авто» очищает поле).
 - *2026-12-27 (Настройки миникарты):* Добавлены `minimap_corner` и `minimap_width` (+ `load_minimap_prefs` / `save_minimap_prefs`) с обратной совместимостью через `#[serde(default)]` и unit-тестом.
+- *2026-12-27 (История комнат):* Добавлены `ONLINE_ROOM_HISTORY_LIMIT = 15`, `LocalRoomEntry { url, name }`, поле `online_room_history` (`#[serde(default)]`), `LocalSettings::remember_online_room` (дедупликация, перенос наверх, обновление имени без затирания существующего, усечение до лимита), `load_online_room_history` / `remember_online_room` и unit-тест.
 
 ## Что осталось исправить
 - [ ] (Опционально) Добавить debounce-сохранение через 1 с после изменения параметров в `settingspanel`.
