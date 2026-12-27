@@ -1,15 +1,30 @@
 use gtk4::glib;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MdBlock {
     RichText(String),
     Code { lang: Option<String>, code: String },
     DisplayMath(String),
+    Table {
+        headers: Vec<String>,
+        alignments: Vec<TableAlign>,
+        rows: Vec<Vec<String>>,
+    },
+    Quote(String),
+    Rule,
 }
 
 pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
     let mut blocks = Vec::new();
     let mut prose_lines: Vec<&str> = Vec::new();
+    let mut quote_lines: Vec<&str> = Vec::new();
     let mut code_lines: Vec<&str> = Vec::new();
     let mut math_lines: Vec<String> = Vec::new();
     let mut in_code = false;
@@ -29,6 +44,18 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
         }
     };
 
+    let flush_quote = |lines: &mut Vec<&str>, out: &mut Vec<MdBlock>| {
+        if lines.is_empty() {
+            return;
+        }
+        let joined = lines.join("\n");
+        lines.clear();
+        if !joined.trim().is_empty() {
+            let trimmed = joined.trim_matches('\n');
+            out.push(MdBlock::Quote(render_prose_to_pango(trimmed)));
+        }
+    };
+
     let flush_math = |lines: &mut Vec<String>, out: &mut Vec<MdBlock>| {
         let joined = lines.join("\n");
         lines.clear();
@@ -38,8 +65,14 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
         }
     };
 
-    for raw_line in input.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let lines: Vec<&str> = input
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
         let trimmed_start = line.trim_start();
 
         if in_code {
@@ -55,6 +88,7 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             } else {
                 code_lines.push(line);
             }
+            i += 1;
             continue;
         }
 
@@ -73,16 +107,19 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             } else {
                 math_lines.push(line.to_owned());
             }
+            i += 1;
             continue;
         }
 
         let backticks = count_leading_backticks(trimmed_start);
         if backticks >= 3 {
             flush_prose(&mut prose_lines, &mut blocks);
+            flush_quote(&mut quote_lines, &mut blocks);
             let lang_part = trimmed_start[backticks..].trim();
             code_lang = (!lang_part.is_empty()).then(|| lang_part.to_owned());
             fence_len = backticks;
             in_code = true;
+            i += 1;
             continue;
         }
 
@@ -93,6 +130,7 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             .or_else(|| trimmed_start.strip_prefix("\\[").map(|_| ("\\[", "\\]")))
         {
             flush_prose(&mut prose_lines, &mut blocks);
+            flush_quote(&mut quote_lines, &mut blocks);
             let after_open = &trimmed_start[open_tok.len()..];
             if let Some(end_pos) = after_open.find(close_tok) {
                 let inner = after_open[..end_pos].trim();
@@ -109,10 +147,80 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
                 }
                 math_close = Some(close_tok);
             }
+            i += 1;
             continue;
         }
 
+        // Horizontal rules: 3+ `-`, `*`, or `_` with optional spaces.
+        if is_horizontal_rule(trimmed_start) {
+            flush_prose(&mut prose_lines, &mut blocks);
+            flush_quote(&mut quote_lines, &mut blocks);
+            blocks.push(MdBlock::Rule);
+            i += 1;
+            continue;
+        }
+
+        // GFM pipe tables: header row followed immediately by delimiter row.
+        if i + 1 < lines.len()
+            && let Some(raw_headers) = split_table_cells(line)
+            && let Some(alignments) = parse_table_delimiter_row(lines[i + 1])
+            && raw_headers.len() == alignments.len()
+        {
+            flush_prose(&mut prose_lines, &mut blocks);
+            flush_quote(&mut quote_lines, &mut blocks);
+            let col_count = raw_headers.len();
+            let headers = raw_headers
+                .into_iter()
+                .map(|cell| render_inline_to_pango(cell.trim()))
+                .collect();
+            let mut rows = Vec::new();
+            i += 2;
+            while i < lines.len() {
+                let row_line = lines[i];
+                let row_trimmed = row_line.trim_start();
+                if row_trimmed.is_empty()
+                    || count_leading_backticks(row_trimmed) >= 3
+                    || row_trimmed.starts_with("$$")
+                    || row_trimmed.starts_with("\\[")
+                    || row_trimmed.starts_with('>')
+                    || is_horizontal_rule(row_trimmed)
+                {
+                    break;
+                }
+                let Some(mut raw_cells) = split_table_cells(row_line) else {
+                    break;
+                };
+                raw_cells.truncate(col_count);
+                while raw_cells.len() < col_count {
+                    raw_cells.push(String::new());
+                }
+                let rendered_row = raw_cells
+                    .into_iter()
+                    .map(|cell| render_inline_to_pango(cell.trim()))
+                    .collect();
+                rows.push(rendered_row);
+                i += 1;
+            }
+            blocks.push(MdBlock::Table {
+                headers,
+                alignments,
+                rows,
+            });
+            continue;
+        }
+
+        // Blockquotes: consecutive lines starting with `>`.
+        if let Some(after_gt) = trimmed_start.strip_prefix('>') {
+            flush_prose(&mut prose_lines, &mut blocks);
+            let content = after_gt.strip_prefix(' ').unwrap_or(after_gt);
+            quote_lines.push(content);
+            i += 1;
+            continue;
+        }
+
+        flush_quote(&mut quote_lines, &mut blocks);
         prose_lines.push(line);
+        i += 1;
     }
 
     if in_code {
@@ -123,10 +231,164 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
     } else if math_close.is_some() {
         flush_math(&mut math_lines, &mut blocks);
     } else {
+        flush_quote(&mut quote_lines, &mut blocks);
         flush_prose(&mut prose_lines, &mut blocks);
     }
 
     blocks
+}
+
+fn is_horizontal_rule(s: &str) -> bool {
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for b in s.bytes() {
+        match b {
+            b'-' | b'*' | b'_' => {
+                if let Some(m) = marker {
+                    if m != b {
+                        return false;
+                    }
+                } else {
+                    marker = Some(b);
+                }
+                count += 1;
+            }
+            b' ' | b'\t' => {}
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+/// Splits a GFM table row on unescaped `|` delimiters outside inline code and math spans.
+/// Returns `None` if the line contains no unescaped table pipe delimiter.
+fn split_table_cells(line: &str) -> Option<Vec<String>> {
+    let s = line.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    let bytes = s.as_bytes();
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut saw_pipe = false;
+    let mut starts_with_pipe = false;
+    let mut ends_with_pipe = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Keep inline backtick spans intact (only if properly closed on this line).
+        if bytes[i] == b'`' {
+            if let Some(end) = s[i + 1..].find('`') {
+                let next_i = i + end + 2;
+                current.push_str(&s[i..next_i]);
+                i = next_i;
+                ends_with_pipe = false;
+                continue;
+            }
+            current.push('`');
+            i += 1;
+            ends_with_pipe = false;
+            continue;
+        }
+
+        // Keep inline `$...$` and `\(...\)` math spans intact so `$|x|$` never splits cells.
+        if bytes[i] == b'$' {
+            if let Some((_, end)) = find_inline_dollar_math(&s[i + 1..]) {
+                let next_i = i + end + 2;
+                current.push_str(&s[i..next_i]);
+                i = next_i;
+                ends_with_pipe = false;
+                continue;
+            }
+        }
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'(') {
+            if let Some((_, end)) = find_inline_paren_math(&s[i + 2..]) {
+                let next_i = i + end + 4;
+                current.push_str(&s[i..next_i]);
+                i = next_i;
+                ends_with_pipe = false;
+                continue;
+            }
+        }
+
+        // Escaped backslash or escaped pipe outside inline atoms.
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'|' {
+                current.push('|');
+                i += 2;
+                ends_with_pipe = false;
+                continue;
+            }
+            if bytes[i + 1] == b'\\' {
+                current.push_str("\\\\");
+                i += 2;
+                ends_with_pipe = false;
+                continue;
+            }
+        }
+
+        if bytes[i] == b'|' {
+            if !saw_pipe && current.trim().is_empty() {
+                starts_with_pipe = true;
+            }
+            saw_pipe = true;
+            cells.push(std::mem::take(&mut current));
+            ends_with_pipe = true;
+            i += 1;
+            continue;
+        }
+
+        let ch = s[i..].chars().next()?;
+        current.push(ch);
+        i += ch.len_utf8();
+        if !ch.is_whitespace() {
+            ends_with_pipe = false;
+        }
+    }
+
+    if !saw_pipe {
+        return None;
+    }
+
+    cells.push(current);
+    if starts_with_pipe && cells.first().is_some_and(|c| c.trim().is_empty()) {
+        cells.remove(0);
+    }
+    if ends_with_pipe && cells.last().is_some_and(|c| c.trim().is_empty()) {
+        cells.pop();
+    }
+
+    (!cells.is_empty()).then(|| cells.into_iter().map(|c| c.trim().to_owned()).collect())
+}
+
+fn parse_table_delimiter_row(line: &str) -> Option<Vec<TableAlign>> {
+    let cells = split_table_cells(line)?;
+    let mut alignments = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let trimmed = cell.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (left_colon, rest) = match trimmed.strip_prefix(':') {
+            Some(r) => (true, r),
+            None => (false, trimmed),
+        };
+        let (right_colon, mid) = match rest.strip_suffix(':') {
+            Some(m) => (true, m),
+            None => (false, rest),
+        };
+        if mid.is_empty() || !mid.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        let align = match (left_colon, right_colon) {
+            (true, true) => TableAlign::Center,
+            (false, true) => TableAlign::Right,
+            _ => TableAlign::Left,
+        };
+        alignments.push(align);
+    }
+    (!alignments.is_empty()).then_some(alignments)
 }
 
 fn count_leading_backticks(s: &str) -> usize {
@@ -149,7 +411,7 @@ fn render_line_to_pango(line: &str) -> String {
     let leading_spaces = line.len() - line.trim_start_matches(' ').len();
     let rest = &line[leading_spaces..];
 
-    // Headings: #, ##, ###...
+    // Headings: #, ##, ###, ####...
     let hash_count = rest.bytes().take_while(|&b| b == b'#').count();
     if (1..=6).contains(&hash_count)
         && let Some(content) = rest[hash_count..].strip_prefix(' ')
@@ -158,8 +420,22 @@ fn render_line_to_pango(line: &str) -> String {
         return match hash_count {
             1 => format!("<span weight='bold' size='x-large'>{inner}</span>"),
             2 => format!("<span weight='bold' size='large'>{inner}</span>"),
-            _ => format!("<span weight='bold'>{inner}</span>"),
+            3 => format!("<span weight='bold'>{inner}</span>"),
+            _ => format!("<span weight='bold' alpha='85%'>{inner}</span>"),
         };
+    }
+
+    // Ordered lists: "1. ", "2. ", ...
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0
+        && let Some(after_digits) = rest[digit_len..].strip_prefix(". ")
+    {
+        let indent = " ".repeat(leading_spaces);
+        let num = &rest[..digit_len];
+        return format!(
+            "{indent}<b>{num}.</b> {}",
+            render_inline_to_pango(after_digits)
+        );
     }
 
     // Bullet lists: "- ", "* ", "+ "
@@ -268,6 +544,25 @@ fn skip_inline_atom(s: &str, i: usize) -> Option<usize> {
     None
 }
 
+fn find_closing_double_tilde(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if let Some(next_i) = skip_inline_atom(s, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'~' && bytes[i + 1] == b'~' {
+            if i > 0 {
+                return Some(i);
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn find_closing_double_star(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -369,6 +664,27 @@ fn render_inline_to_pango(input: &str) -> String {
                 continue;
             }
             plain.push('$');
+            rest = after;
+            continue;
+        }
+
+        // Strikethrough: ~~...~~
+        if let Some(after) = rest.strip_prefix("~~") {
+            let starts_ws = after.chars().next().is_none_or(char::is_whitespace);
+            if !starts_ws
+                && let Some(end) = find_closing_double_tilde(after)
+            {
+                let inner = &after[..end];
+                if !inner.chars().last().is_some_and(char::is_whitespace) {
+                    flush_plain(&mut plain, &mut out);
+                    out.push_str("<s>");
+                    out.push_str(&render_inline_to_pango(inner));
+                    out.push_str("</s>");
+                    rest = &after[end + 2..];
+                    continue;
+                }
+            }
+            plain.push_str("~~");
             rest = after;
             continue;
         }
@@ -581,8 +897,8 @@ mod tests {
             panic!("expected RichText");
         };
         assert_valid_pango(markup);
-        assert!(markup.contains("<sup><i>i</i><i>π</i></sup>"));
-        assert!(markup.contains("<i>x</i><sup>2</sup>"));
+        assert!(markup.contains("<span size='x-small' rise='2800'><i>i</i><i>π</i></span>"));
+        assert!(markup.contains("<i>x</i><span size='x-small' rise='2800'>2</span>"));
         assert!(markup.contains("$100"));
         assert!(markup.contains("$5 and $10"));
         assert!(markup.contains("<tt>$x^2$</tt>"));
@@ -595,5 +911,108 @@ mod tests {
                 code: "$$x^2$$".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn parses_gfm_tables_with_alignment_escaped_pipes_and_math() {
+        let input = "\
+| Формула | Модуль | Значение |
+| :--- | :---: | ---: |
+| $C_{12}^9$ | $|x|$ | **220** |
+| a \\| b | `c|d` |
+";
+        let blocks = parse_markdown_blocks(input);
+        assert_eq!(blocks.len(), 1);
+        let MdBlock::Table {
+            headers,
+            alignments,
+            rows,
+        } = &blocks[0]
+        else {
+            panic!("expected Table, got {:?}", blocks[0]);
+        };
+        assert_eq!(headers.len(), 3);
+        assert_eq!(
+            alignments,
+            &vec![TableAlign::Left, TableAlign::Center, TableAlign::Right]
+        );
+        assert_eq!(rows.len(), 2);
+        for h in headers {
+            assert_valid_pango(h);
+        }
+        for row in rows {
+            assert_eq!(row.len(), 3);
+            for cell in row {
+                assert_valid_pango(cell);
+            }
+        }
+        assert!(rows[0][0].contains("<span size='x-small' rise='-1800'>12</span>"));
+        assert!(rows[0][0].contains("<span size='x-small' rise='2800'>9</span>"));
+        assert!(rows[0][1].contains('|'));
+        assert_eq!(rows[0][2], "<b>220</b>");
+        assert_eq!(rows[1][0], "a | b");
+        assert_eq!(rows[1][1], "<tt>c|d</tt>");
+        assert_eq!(rows[1][2], "");
+
+        // Header and delimiter without outer pipes.
+        let bare = "A | B\n--- | ---:\n1 | 2";
+        let bare_blocks = parse_markdown_blocks(bare);
+        assert_eq!(bare_blocks.len(), 1);
+        assert!(matches!(
+            &bare_blocks[0],
+            MdBlock::Table { alignments, rows, .. }
+            if alignments == &[TableAlign::Left, TableAlign::Right] && rows.len() == 1
+        ));
+
+        // Escaped norm `\|v\|` inside math stays intact.
+        let math_norm = "| Expr | Val |\n| --- | --- |\n| $\\|v\\|$ | 1 |";
+        let norm_blocks = parse_markdown_blocks(math_norm);
+        assert_eq!(norm_blocks.len(), 1);
+        if let MdBlock::Table { rows, .. } = &norm_blocks[0] {
+            assert_valid_pango(&rows[0][0]);
+            assert_eq!(rows[0].len(), 2);
+        } else {
+            panic!("expected Table");
+        }
+    }
+
+    #[test]
+    fn parses_blockquotes_rules_strikethrough_h4_and_ordered_lists() {
+        let input = "\
+#### Подзаголовок 4
+1. **Первый** и ~~старый~~ текст
+2. Незакрытый ~~стрик
+
+> Цитата с **жирным** и $x^2$
+> Вторая строка цитаты
+
+---
+* * *
+___
+После
+";
+        let blocks = parse_markdown_blocks(input);
+        assert_eq!(blocks.len(), 6);
+
+        let MdBlock::RichText(intro) = &blocks[0] else {
+            panic!("expected RichText");
+        };
+        assert_valid_pango(intro);
+        assert!(intro.contains("<span weight='bold' alpha='85%'>Подзаголовок 4</span>"));
+        assert!(intro.contains("<b>1.</b> <b>Первый</b> и <s>старый</s> текст"));
+        assert!(intro.contains("<b>2.</b> Незакрытый ~~стрик"));
+
+        let MdBlock::Quote(quote) = &blocks[1] else {
+            panic!("expected Quote");
+        };
+        assert_valid_pango(quote);
+        assert!(quote.contains("Цитата с <b>жирным</b>"));
+        assert!(quote.contains("<span size='x-small' rise='2800'>2</span>"));
+        assert!(quote.contains("Вторая строка цитаты"));
+
+        assert_eq!(blocks[2], MdBlock::Rule);
+        assert_eq!(blocks[3], MdBlock::Rule);
+        assert_eq!(blocks[4], MdBlock::Rule);
+        assert!(matches!(&blocks[5], MdBlock::RichText(s) if s == "После"));
     }
 }

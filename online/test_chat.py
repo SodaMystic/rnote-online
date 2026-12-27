@@ -691,6 +691,368 @@ class SharedChatTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("th-0", ids)
         self.assertIn(f"th-{server.MAX_CHAT_THREADS - 1}", ids)
 
+    async def test_per_thread_owner_hash_isolation_and_no_leak(self):
+        b_key = "participant-b-secret-key-0123456789abcdef"
+        b_hash = hashlib.sha256(b_key.encode("utf-8")).hexdigest()
+        other_key = "other-participant-secret-key-9876543210"
+        other_hash = hashlib.sha256(other_key.encode("utf-8")).hexdigest()
+
+        ws_a, _cid_a, _w_a = await self.connect_peer()
+        ws_b, _cid_b, _w_b = await self.connect_peer()
+        ws_c = None
+        try:
+            self.assertEqual((await self.recv_json(ws_a))["type"], "peers")
+
+            # Participant B creates a thread with owner_hash via REST
+            r_create = await self.client.post(
+                f"{self.room}/chats",
+                json={
+                    "thread": {
+                        "id": "b-thread",
+                        "title": "Ветка B",
+                        "owner_hash": b_hash,
+                    }
+                },
+            )
+            self.assertEqual(r_create.status, 201)
+            create_text = await r_create.text()
+            self.assertNotIn("owner_hash", create_text)
+            self.assertNotIn(b_hash, create_text)
+
+            ev_a = await self.recv_json(ws_a)
+            ev_b = await self.recv_json(ws_b)
+            self.assertEqual(ev_a["type"], "chat_thread_created")
+            self.assertEqual(ev_a, ev_b)
+            ev_text = json.dumps(ev_a)
+            self.assertNotIn("owner_hash", ev_text)
+            self.assertNotIn(b_hash, ev_text)
+
+            # Duplicate create with a different owner_hash must NOT overwrite B's owner_hash
+            r_dup = await self.client.post(
+                f"{self.room}/chats",
+                json={"id": "b-thread", "title": "Hijack", "owner_hash": other_hash},
+            )
+            self.assertEqual(r_dup.status, 200)
+            dup_text = await r_dup.text()
+            self.assertNotIn("owner_hash", dup_text)
+            self.assertNotIn(b_hash, dup_text)
+            self.assertNotIn(other_hash, dup_text)
+
+            # Rename response must also strip owner_hash
+            r_rn = await self.client.post(
+                f"{self.room}/chats/b-thread/rename", json={"title": "Ветка B renamed"}
+            )
+            self.assertEqual(r_rn.status, 200)
+            rn_text = await r_rn.text()
+            self.assertNotIn("owner_hash", rn_text)
+            self.assertNotIn(b_hash, rn_text)
+            self.assertEqual((await self.recv_json(ws_a))["type"], "chat_thread_renamed")
+            self.assertEqual((await self.recv_json(ws_b))["type"], "chat_thread_renamed")
+
+            # Post a message into b-thread
+            r_msg = await self.client.post(
+                f"{self.room}/chats/b-thread/messages",
+                json={"message": make_msg("bm-1", content="Привет из B")},
+            )
+            self.assertEqual(r_msg.status, 201)
+            self.assertEqual((await self.recv_json(ws_a))["type"], "chat_message")
+            self.assertEqual((await self.recv_json(ws_b))["type"], "chat_message")
+
+            # GET /chats, GET /chat, and welcome.chats must never leak owner_hash
+            chats_text = await (await self.client.get(f"{self.room}/chats")).text()
+            self.assertNotIn("owner_hash", chats_text)
+            self.assertNotIn(b_hash, chats_text)
+
+            chat_text = await (await self.client.get(f"{self.room}/chat")).text()
+            self.assertNotIn("owner_hash", chat_text)
+            self.assertNotIn(b_hash, chat_text)
+
+            ws_c, _cid_c, welcome_c = await self.connect_peer()
+            self.assertEqual((await self.recv_json(ws_a))["type"], "peers")
+            self.assertEqual((await self.recv_json(ws_b))["type"], "peers")
+            welcome_text = json.dumps(welcome_c)
+            self.assertNotIn("owner_hash", welcome_text)
+            self.assertNotIn(b_hash, welcome_text)
+            self.assertEqual([t["id"] for t in welcome_c["chats"]], ["b-thread"])
+
+            # Room creator (A) gets 403 trying to clear or delete B's thread (REST & WS)
+            for key in (self.owner_key, other_key, "", None):
+                r_clr_deny = await self.client.post(
+                    f"{self.room}/chat/clear",
+                    json={"owner_key": key, "thread_id": "b-thread"},
+                )
+                self.assertEqual(r_clr_deny.status, 403)
+                r_del_deny = await self.client.post(
+                    f"{self.room}/chats/b-thread/delete",
+                    json={"owner_key": key},
+                )
+                self.assertEqual(r_del_deny.status, 403)
+
+            await ws_a.send_json(
+                {"type": "chat_clear", "thread_id": "b-thread", "owner_key": self.owner_key}
+            )
+            err_clr = await self.recv_json(ws_a)
+            self.assertEqual(err_clr["type"], "error")
+            self.assertEqual(err_clr["status"], 403)
+
+            await ws_a.send_json(
+                {"type": "chat_thread_delete", "thread_id": "b-thread", "owner_key": self.owner_key}
+            )
+            err_del = await self.recv_json(ws_a)
+            self.assertEqual(err_del["type"], "error")
+            self.assertEqual(err_del["status"], 403)
+
+            # Whole-room clear stays room-creator-only
+            r_all_deny = await self.client.post(
+                f"{self.room}/chat/clear", json={"owner_key": b_key}
+            )
+            self.assertEqual(r_all_deny.status, 403)
+
+            # Participant B can clear own thread via REST
+            r_clr_ok = await self.client.post(
+                f"{self.room}/chat/clear",
+                json={"owner_key": b_key, "thread_id": "b-thread"},
+            )
+            self.assertEqual(r_clr_ok.status, 200)
+            self.assertEqual(await self.recv_json(ws_a), {"type": "chat_cleared", "thread_id": "b-thread"})
+            self.assertEqual(await self.recv_json(ws_b), {"type": "chat_cleared", "thread_id": "b-thread"})
+            self.assertEqual(await self.recv_json(ws_c), {"type": "chat_cleared", "thread_id": "b-thread"})
+
+            # Re-add message and clear via WS as B
+            r_msg2 = await self.client.post(
+                f"{self.room}/chats/b-thread/messages",
+                json={"message": make_msg("bm-2", content="Снова B")},
+            )
+            self.assertEqual(r_msg2.status, 201)
+            for w in (ws_a, ws_b, ws_c):
+                self.assertEqual((await self.recv_json(w))["type"], "chat_message")
+
+            await ws_b.send_json(
+                {"type": "chat_clear", "thread_id": "b-thread", "owner_key": b_key}
+            )
+            for w in (ws_a, ws_b, ws_c):
+                self.assertEqual(await self.recv_json(w), {"type": "chat_cleared", "thread_id": "b-thread"})
+
+            # Participant B deletes own thread via REST
+            r_del_ok = await self.client.post(
+                f"{self.room}/chats/b-thread/delete", json={"owner_key": b_key}
+            )
+            self.assertEqual(r_del_ok.status, 200)
+            self.assertEqual(await r_del_ok.json(), {"deleted": True})
+            for w in (ws_a, ws_b, ws_c):
+                self.assertEqual(
+                    await self.recv_json(w),
+                    {"type": "chat_thread_deleted", "thread_id": "b-thread"},
+                )
+
+            # Participant B creates via WS with owner_hash and deletes via WS
+            await ws_b.send_json(
+                {
+                    "type": "chat_thread_create",
+                    "thread": {"id": "b-ws", "title": "WS B", "owner_hash": b_hash},
+                }
+            )
+            for w in (ws_a, ws_b, ws_c):
+                ev = await self.recv_json(w)
+                self.assertEqual(ev["type"], "chat_thread_created")
+                self.assertNotIn("owner_hash", json.dumps(ev))
+                self.assertNotIn(b_hash, json.dumps(ev))
+
+            await ws_a.send_json(
+                {"type": "chat_thread_delete", "thread_id": "b-ws", "owner_key": self.owner_key}
+            )
+            self.assertEqual((await self.recv_json(ws_a))["status"], 403)
+
+            await ws_b.send_json(
+                {"type": "chat_thread_delete", "thread_id": "b-ws", "owner_key": b_key}
+            )
+            for w in (ws_a, ws_b, ws_c):
+                self.assertEqual(
+                    await self.recv_json(w),
+                    {"type": "chat_thread_deleted", "thread_id": "b-ws"},
+                )
+        finally:
+            await ws_a.close()
+            await ws_b.close()
+            if ws_c is not None:
+                await ws_c.close()
+
+    async def test_per_thread_owner_hash_autocreate_and_legacy_fallback(self):
+        b_key = "auto-creator-b-key-0123456789abcdef"
+        b_hash = hashlib.sha256(b_key.encode("utf-8")).hexdigest()
+
+        ws_a, _cid_a, _w_a = await self.connect_peer()
+        try:
+            # Auto-create via WS chat_append with owner_hash
+            await ws_a.send_json(
+                {
+                    "type": "chat_append",
+                    "thread_id": "auto-b-ws",
+                    "owner_hash": b_hash,
+                    "message": make_msg("ab-1", content="Auto WS"),
+                }
+            )
+            self.assertEqual((await self.recv_json(ws_a))["type"], "chat_message")
+
+            # Auto-create via REST POST /chats/{id}/messages with owner_hash
+            r_rest = await self.client.post(
+                f"{self.room}/chats/auto-b-rest/messages",
+                json={
+                    "owner_hash": b_hash,
+                    "message": make_msg("ab-2", content="Auto REST"),
+                },
+            )
+            self.assertEqual(r_rest.status, 201)
+            self.assertEqual((await self.recv_json(ws_a))["type"], "chat_message")
+
+            # Auto-create via REST POST /chat with owner_hash
+            r_chat = await self.client.post(
+                f"{self.room}/chat",
+                json={
+                    "thread_id": "auto-b-post-chat",
+                    "owner_hash": b_hash,
+                    "message": make_msg("ab-3", content="Auto POST /chat"),
+                },
+            )
+            self.assertEqual(r_chat.status, 201)
+            self.assertEqual((await self.recv_json(ws_a))["type"], "chat_message")
+
+            # Room creator cannot clear/delete any of B's auto-created threads
+            for tid in ("auto-b-ws", "auto-b-rest", "auto-b-post-chat"):
+                c403 = await self.client.post(
+                    f"{self.room}/chat/clear",
+                    json={"owner_key": self.owner_key, "thread_id": tid},
+                )
+                self.assertEqual(c403.status, 403)
+                d403 = await self.client.post(
+                    f"{self.room}/chats/{tid}/delete",
+                    json={"owner_key": self.owner_key},
+                )
+                self.assertEqual(d403.status, 403)
+
+                # Creator B succeeds
+                c200 = await self.client.post(
+                    f"{self.room}/chat/clear",
+                    json={"owner_key": b_key, "thread_id": tid},
+                )
+                self.assertEqual(c200.status, 200)
+                self.assertEqual(
+                    await self.recv_json(ws_a),
+                    {"type": "chat_cleared", "thread_id": tid},
+                )
+                d200 = await self.client.post(
+                    f"{self.room}/chats/{tid}/delete",
+                    json={"owner_key": b_key},
+                )
+                self.assertEqual(d200.status, 200)
+                self.assertEqual(
+                    await self.recv_json(ws_a),
+                    {"type": "chat_thread_deleted", "thread_id": tid},
+                )
+
+            # Invalid owner_hash (uppercase / wrong length / non-str) is ignored (legacy thread)
+            for idx, bad_hash in enumerate((b_hash.upper(), "abcd", 12345)):
+                tid = f"bad-hash-{idx}"
+                r = await self.client.post(
+                    f"{self.room}/chats",
+                    json={"id": tid, "title": "Legacy", "owner_hash": bad_hash},
+                )
+                self.assertEqual(r.status, 201)
+                self.assertEqual((await self.recv_json(ws_a))["type"], "chat_thread_created")
+                # Room creator still owns legacy thread
+                self.assertEqual(
+                    (
+                        await self.client.post(
+                            f"{self.room}/chat/clear",
+                            json={"owner_key": self.owner_key, "thread_id": tid},
+                        )
+                    ).status,
+                    200,
+                )
+                self.assertEqual((await self.recv_json(ws_a))["type"], "chat_cleared")
+                self.assertEqual(
+                    (
+                        await self.client.post(
+                            f"{self.room}/chats/{tid}/delete",
+                            json={"owner_key": self.owner_key},
+                        )
+                    ).status,
+                    200,
+                )
+                self.assertEqual((await self.recv_json(ws_a))["type"], "chat_thread_deleted")
+        finally:
+            await ws_a.close()
+
+    async def test_per_thread_owner_hash_persistence_across_restart(self):
+        b_key = "persisted-b-key-0123456789abcdef"
+        b_hash = hashlib.sha256(b_key.encode("utf-8")).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_dir = Path(tmpdir)
+            app1 = server.make_app(state_dir=state_dir)
+            client1 = TestClient(TestServer(app1))
+            await client1.start_server()
+            try:
+                resp = await client1.post(
+                    "/rooms",
+                    json={"protocol": 1, "document": {"title": "p-owner"}, "strokes": {}},
+                )
+                self.assertEqual(resp.status, 201)
+                created = await resp.json()
+                token = created["room"]
+                room_owner_key = created["chat_owner_key"]
+
+                r1 = await client1.post(
+                    f"/rooms/{token}/chats",
+                    json={"id": "b-persisted", "title": "Persisted B", "owner_hash": b_hash},
+                )
+                self.assertEqual(r1.status, 201)
+                r2 = await client1.post(
+                    f"/rooms/{token}/chats/b-persisted/messages",
+                    json={"message": make_msg("bp-1", content="keep owner")},
+                )
+                self.assertEqual(r2.status, 201)
+            finally:
+                await client1.close()
+
+            app2 = server.make_app(state_dir=state_dir)
+            client2 = TestClient(TestServer(app2))
+            await client2.start_server()
+            try:
+                chats_text = await (await client2.get(f"/rooms/{token}/chats")).text()
+                self.assertNotIn("owner_hash", chats_text)
+                self.assertNotIn(b_hash, chats_text)
+
+                chat_text = await (await client2.get(f"/rooms/{token}/chat")).text()
+                self.assertNotIn("owner_hash", chat_text)
+                self.assertNotIn(b_hash, chat_text)
+
+                # Room creator still gets 403 after restart
+                c403 = await client2.post(
+                    f"/rooms/{token}/chat/clear",
+                    json={"owner_key": room_owner_key, "thread_id": "b-persisted"},
+                )
+                self.assertEqual(c403.status, 403)
+                d403 = await client2.post(
+                    f"/rooms/{token}/chats/b-persisted/delete",
+                    json={"owner_key": room_owner_key},
+                )
+                self.assertEqual(d403.status, 403)
+
+                # Thread owner B still succeeds after restart
+                c200 = await client2.post(
+                    f"/rooms/{token}/chat/clear",
+                    json={"owner_key": b_key, "thread_id": "b-persisted"},
+                )
+                self.assertEqual(c200.status, 200)
+                d200 = await client2.post(
+                    f"/rooms/{token}/chats/b-persisted/delete",
+                    json={"owner_key": b_key},
+                )
+                self.assertEqual(d200.status, 200)
+            finally:
+                await client2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

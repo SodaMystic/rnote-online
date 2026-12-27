@@ -15,6 +15,13 @@ const CHAT_READ_TIMEOUT_SECS: u64 = 180;
 const MAX_ERROR_BODY_CHARS: usize = 500;
 const MAX_GEMINI_MODEL_PAGES: usize = 10;
 
+pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = "Ты — умный, точный и лаконичный ассистент, встроенный в заметки Rnote.\n\
+Помогай пользователю разбирать конспекты, задачи, схемы, код и прикреплённые изображения холста.\n\
+Правила оформления:\n\
+- ВСЕГДА записывай любые формулы, переменные, индексы, степени, дроби, корни, греческие буквы, суммы, интегралы и математические символы строго в LaTeX (`$...$` для строчных формул, `$$...$$` для вынесенных формул). НИКОГДА не заменяй их юникод-символами вроде ², ₁, ∑, ∫, →, ≤, ≥, ×, α, π в тексте.\n\
+- Для структурированных ответов используй Markdown: заголовки, списки, цитаты, блоки кода с указанием языка и таблицы (GFM `| ... | ... |`) для сравнений и сводок.\n\
+- Объясняй по шагам и по делу, без лишней воды. Отвечай на языке пользователя (по умолчанию — русский).";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(crate) enum AiProviderKind {
     #[default]
@@ -76,7 +83,7 @@ impl Default for AiProviderProfile {
             api_key: String::new(),
             selected_model: String::new(),
             cached_models: Vec::new(),
-            system_prompt: String::new(),
+            system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
             reasoning_effort: ReasoningEffort::Auto,
             web_search_enabled: false,
         }
@@ -93,7 +100,7 @@ impl AiProviderProfile {
             api_key: String::new(),
             selected_model: String::new(),
             cached_models: Vec::new(),
-            system_prompt: String::new(),
+            system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
             reasoning_effort: ReasoningEffort::Auto,
             web_search_enabled: false,
         }
@@ -1031,12 +1038,16 @@ fn post_gemini_with_retry(
 }
 
 pub(crate) fn send_chat_streaming(
-    req: ChatRequest,
+    mut req: ChatRequest,
     on_chunk: impl FnMut(StreamChunk),
 ) -> anyhow::Result<ChatResponse> {
     let model = req.profile.selected_model.trim();
     if model.is_empty() {
         return Err(anyhow!("Модель не выбрана"));
+    }
+
+    if req.profile.system_prompt.trim().is_empty() {
+        req.profile.system_prompt = DEFAULT_SYSTEM_PROMPT.to_owned();
     }
 
     let agent = ureq::AgentBuilder::new()
@@ -1301,5 +1312,15 @@ mod tests {
             ]
         });
         assert_eq!(parse_gemini_models(&body), vec!["gemini-2.5-pro"]);
+    }
+
+    #[test]
+    fn default_profiles_use_latex_system_prompt() {
+        assert_eq!(AiProviderProfile::default().system_prompt, DEFAULT_SYSTEM_PROMPT);
+        assert_eq!(
+            AiProviderProfile::default_gemini().system_prompt,
+            DEFAULT_SYSTEM_PROMPT
+        );
+        assert!(DEFAULT_SYSTEM_PROMPT.contains("LaTeX"));
     }
 }

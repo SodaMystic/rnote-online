@@ -295,6 +295,14 @@ def _is_valid_sha256_hex(value: object) -> bool:
     )
 
 
+def _sanitize_owner_hash(raw: object) -> str | None:
+    return raw if _is_valid_sha256_hex(raw) else None
+
+
+def _public_thread(thread: dict) -> dict:
+    return {k: v for k, v in thread.items() if k != "owner_hash"}
+
+
 def sanitize_chat_message(raw: object) -> dict | None:
     if not isinstance(raw, dict):
         return None
@@ -506,6 +514,16 @@ def verify_chat_owner(room: Room, owner_key: object) -> bool:
     return hmac.compare_digest(digest, room.chat_owner_hash)
 
 
+def verify_thread_owner(room: Room, thread: dict | None, owner_key: object) -> bool:
+    if not isinstance(owner_key, str) or not owner_key.strip():
+        return False
+    thread_owner_hash = _sanitize_owner_hash(thread.get("owner_hash")) if thread is not None else None
+    if thread_owner_hash is not None:
+        digest = hashlib.sha256(owner_key.encode("utf-8")).hexdigest()
+        return hmac.compare_digest(digest, thread_owner_hash)
+    return verify_chat_owner(room, owner_key)
+
+
 async def _safe_flush_room(
     state_dir: Path,
     token: str,
@@ -546,6 +564,7 @@ async def create_chat_thread(
         updated_at = _sanitize_timestamp(raw_thread.get("updated_at"), default=created_at)
         while len(room.chat_threads) >= MAX_CHAT_THREADS:
             _evict_oldest_thread(room.chat_threads)
+        owner_hash = _sanitize_owner_hash(raw_thread.get("owner_hash"))
         thread = {
             "id": tid,
             "title": title,
@@ -553,6 +572,8 @@ async def create_chat_thread(
             "updated_at": updated_at,
             "messages": [],
         }
+        if owner_hash is not None:
+            thread["owner_hash"] = owner_hash
         room.chat_threads.append(thread)
         _sync_default_chat_messages(room)
         room.chat_version += 1
@@ -562,7 +583,7 @@ async def create_chat_thread(
         if state_dir is not None and token is not None and rooms is not None:
             room.ws.spawn(_safe_flush_room(state_dir, token, room, rooms))
         await room.ws.broadcast_json_all(
-            {"type": "chat_thread_created", "thread": thread},
+            {"type": "chat_thread_created", "thread": _public_thread(thread)},
             dump_compact,
             GZIP_MIN_BYTES,
         )
@@ -616,12 +637,15 @@ async def delete_chat_thread(
     async with room.ws.durable_lock:
         if rooms is not None and token is not None and rooms.get(token) is not room:
             raise web.HTTPNotFound(text="Room not found or expired")
-        if not verify_chat_owner(room, owner_key):
-            return False, False
         tid = sanitize_thread_id(thread_id)
         if tid is None:
+            if not verify_chat_owner(room, owner_key):
+                return False, False
             return True, False
         idx = next((i for i, t in enumerate(room.chat_threads) if t["id"] == tid), None)
+        thread = room.chat_threads[idx] if idx is not None else None
+        if not verify_thread_owner(room, thread, owner_key):
+            return False, False
         if idx is None:
             return True, False
         removed = room.chat_threads.pop(idx)
@@ -646,6 +670,7 @@ async def append_chat_message(
     raw_msg: object,
     thread_id: object = DEFAULT_CHAT_THREAD_ID,
     thread_title: object = None,
+    owner_hash: object = None,
     *,
     state_dir: Path | None = None,
     token: str | None = None,
@@ -668,6 +693,7 @@ async def append_chat_message(
             while len(room.chat_threads) >= MAX_CHAT_THREADS:
                 _evict_oldest_thread(room.chat_threads, protect_id=tid)
             title = _thread_title_from_message(msg, tid, thread_title)
+            clean_owner_hash = _sanitize_owner_hash(owner_hash)
             thread = {
                 "id": tid,
                 "title": title,
@@ -675,6 +701,8 @@ async def append_chat_message(
                 "updated_at": msg["created_at"],
                 "messages": [],
             }
+            if clean_owner_hash is not None:
+                thread["owner_hash"] = clean_owner_hash
             room.chat_threads.append(thread)
         for existing in thread["messages"]:
             if existing["id"] == msg["id"]:
@@ -710,18 +738,20 @@ async def clear_chat_messages(
     async with room.ws.durable_lock:
         if rooms is not None and token is not None and rooms.get(token) is not room:
             raise web.HTTPNotFound(text="Room not found or expired")
-        if not verify_chat_owner(room, owner_key):
-            return False
         if thread_id is not None:
             tid = sanitize_thread_id(thread_id)
             if tid is None:
                 raise ValueError("Invalid thread id")
             thread = _find_chat_thread(room, tid)
+            if not verify_thread_owner(room, thread, owner_key):
+                return False
             if thread is not None:
                 thread["messages"].clear()
                 thread["updated_at"] = int(time.time())
             broadcast_payload: dict = {"type": "chat_cleared", "thread_id": tid}
         else:
+            if not verify_chat_owner(room, owner_key):
+                return False
             for t in room.chat_threads:
                 t["messages"].clear()
             room.chat_threads.clear()
@@ -1230,15 +1260,17 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
                             if msg is not None and msg["id"] not in seen_msg_ids:
                                 seen_msg_ids.add(msg["id"])
                                 msgs.append(msg)
-                    chat_threads.append(
-                        {
-                            "id": tid,
-                            "title": title,
-                            "created_at": t_created,
-                            "updated_at": t_updated,
-                            "messages": msgs,
-                        }
-                    )
+                    thread_entry = {
+                        "id": tid,
+                        "title": title,
+                        "created_at": t_created,
+                        "updated_at": t_updated,
+                        "messages": msgs,
+                    }
+                    owner_hash = _sanitize_owner_hash(raw_t.get("owner_hash"))
+                    if owner_hash is not None:
+                        thread_entry["owner_hash"] = owner_hash
+                    chat_threads.append(thread_entry)
                 _trim_all_chat_threads(chat_threads)
             else:
                 raw_chat = data.get("chat_messages")
@@ -1310,16 +1342,19 @@ async def _flush_room(
         document_raw = room.document_raw
         stroke_items = list(room.stroke_raw.items())
         name = room.name
-        chat_threads = [
-            {
+        chat_threads = []
+        for t in room.chat_threads:
+            entry = {
                 "id": t["id"],
                 "title": t["title"],
                 "created_at": t["created_at"],
                 "updated_at": t["updated_at"],
                 "messages": list(t["messages"]),
             }
-            for t in room.chat_threads
-        ]
+            owner_hash = _sanitize_owner_hash(t.get("owner_hash"))
+            if owner_hash is not None:
+                entry["owner_hash"] = owner_hash
+            chat_threads.append(entry)
         chat_owner_hash = room.chat_owner_hash
         body = await asyncio.to_thread(
             _serialize_room_for_disk,
@@ -1871,7 +1906,7 @@ async def get_chat(request):
         request,
         {
             "messages": list(_default_chat_messages(room)),
-            "threads": room.chat_threads,
+            "threads": [_public_thread(t) for t in room.chat_threads],
         },
         status=200,
     )
@@ -1884,12 +1919,14 @@ async def post_chat(request):
     raw_msg = data["message"] if "message" in data else data
     thread_id = data.get("thread_id", DEFAULT_CHAT_THREAD_ID)
     thread_title = data.get("thread_title")
+    owner_hash = data.get("owner_hash")
     try:
         msg, tid, created = await append_chat_message(
             room,
             raw_msg,
             thread_id=thread_id,
             thread_title=thread_title,
+            owner_hash=owner_hash,
             state_dir=request.app[STATE_DIR],
             token=token,
             rooms=request.app[ROOMS],
@@ -1925,7 +1962,9 @@ async def clear_chat(request):
 
 async def get_chats(request):
     room = get_room(request)
-    return await json_response(request, {"threads": room.chat_threads}, status=200)
+    return await json_response(
+        request, {"threads": [_public_thread(t) for t in room.chat_threads]}, status=200
+    )
 
 
 async def post_chats(request):
@@ -1943,7 +1982,9 @@ async def post_chats(request):
         )
     except ValueError as err:
         return await json_response(request, {"error": str(err)}, status=400)
-    return await json_response(request, {"thread": thread}, status=201 if created else 200)
+    return await json_response(
+        request, {"thread": _public_thread(thread)}, status=201 if created else 200
+    )
 
 
 async def post_chat_thread_message(request):
@@ -1953,12 +1994,14 @@ async def post_chat_thread_message(request):
     data, _ = await read_json_body(request, max_bytes=MAX_CHAT_BYTES)
     raw_msg = data["message"] if "message" in data else data
     thread_title = data.get("thread_title")
+    owner_hash = data.get("owner_hash")
     try:
         msg, tid, created = await append_chat_message(
             room,
             raw_msg,
             thread_id=thread_id,
             thread_title=thread_title,
+            owner_hash=owner_hash,
             state_dir=request.app[STATE_DIR],
             token=token,
             rooms=request.app[ROOMS],
@@ -1988,7 +2031,7 @@ async def rename_chat_thread_handler(request):
         return await json_response(request, {"error": str(err)}, status=400)
     if thread is None:
         return await json_response(request, {"error": "Chat thread not found"}, status=404)
-    return await json_response(request, {"thread": thread}, status=200)
+    return await json_response(request, {"thread": _public_thread(thread)}, status=200)
 
 
 async def delete_chat_thread_handler(request):

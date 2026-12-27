@@ -20,6 +20,20 @@ const SETTINGS_DIR_NAME: &str = "rnote-online";
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const ONLINE_SERVER_HISTORY_LIMIT: usize = 10;
 pub(crate) const ONLINE_ROOM_HISTORY_LIMIT: usize = 15;
+fn default_ai_text_font_size() -> u32 {
+    DEFAULT_AI_TEXT_FONT_SIZE
+}
+
+fn default_ai_latex_font_size() -> u32 {
+    DEFAULT_AI_LATEX_FONT_SIZE
+}
+
+const DEFAULT_AI_TEXT_FONT_SIZE: u32 = 13;
+const DEFAULT_AI_LATEX_FONT_SIZE: u32 = 13;
+const MIN_AI_TEXT_FONT_SIZE: u32 = 11;
+const MAX_AI_TEXT_FONT_SIZE: u32 = 20;
+const MIN_AI_LATEX_FONT_SIZE: u32 = 10;
+const MAX_AI_LATEX_FONT_SIZE: u32 = 26;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LocalRoomEntry {
@@ -85,6 +99,12 @@ pub(crate) struct LocalSettings {
     ai_profiles: Vec<serde_json::Value>,
     #[serde(default)]
     ai_active_profile_id: Option<String>,
+    #[serde(default = "default_ai_text_font_size")]
+    ai_text_font_size: u32,
+    #[serde(default = "default_ai_latex_font_size")]
+    ai_latex_font_size: u32,
+    #[serde(default)]
+    ai_thread_owner_keys: BTreeMap<String, String>,
 
     pub(crate) minimap_corner: String,
     pub(crate) minimap_width: i32,
@@ -145,6 +165,9 @@ impl Default for LocalSettings {
 
             ai_profiles: Vec::new(),
             ai_active_profile_id: None,
+            ai_text_font_size: DEFAULT_AI_TEXT_FONT_SIZE,
+            ai_latex_font_size: DEFAULT_AI_LATEX_FONT_SIZE,
+            ai_thread_owner_keys: BTreeMap::new(),
 
             minimap_corner: "bottom-right".to_owned(),
             minimap_width: 160,
@@ -475,6 +498,99 @@ pub(crate) fn load_online_room_owner_key(url: &str) -> Option<String> {
         .get(url)
         .cloned()
         .filter(|s| !s.trim().is_empty())
+}
+
+fn clamp_ai_text_font_size(size: u32) -> u32 {
+    if size == 0 {
+        DEFAULT_AI_TEXT_FONT_SIZE
+    } else {
+        size.clamp(MIN_AI_TEXT_FONT_SIZE, MAX_AI_TEXT_FONT_SIZE)
+    }
+}
+
+fn clamp_ai_latex_font_size(size: u32) -> u32 {
+    if size == 0 {
+        DEFAULT_AI_LATEX_FONT_SIZE
+    } else {
+        size.clamp(MIN_AI_LATEX_FONT_SIZE, MAX_AI_LATEX_FONT_SIZE)
+    }
+}
+
+fn ai_thread_owner_map_key(room_url: &str, thread_id: &str) -> Option<String> {
+    let url = room_url.trim().trim_end_matches('/');
+    let tid = thread_id.trim();
+    if url.is_empty() || tid.is_empty() {
+        return None;
+    }
+    Some(format!("{url}#{tid}"))
+}
+
+pub(crate) fn load_ai_font_sizes() -> (u32, u32) {
+    let Ok(path) = settings_file_path() else {
+        return (DEFAULT_AI_TEXT_FONT_SIZE, DEFAULT_AI_LATEX_FONT_SIZE);
+    };
+    let settings = load_from_path(&path);
+    (
+        clamp_ai_text_font_size(settings.ai_text_font_size),
+        clamp_ai_latex_font_size(settings.ai_latex_font_size),
+    )
+}
+
+pub(crate) fn save_ai_font_sizes(text_size: u32, latex_size: u32) {
+    let text_size = clamp_ai_text_font_size(text_size);
+    let latex_size = clamp_ai_latex_font_size(latex_size);
+    if let Err(err) = update_local_settings(|settings| {
+        if settings.ai_text_font_size == text_size && settings.ai_latex_font_size == latex_size {
+            return false;
+        }
+        settings.ai_text_font_size = text_size;
+        settings.ai_latex_font_size = latex_size;
+        true
+    }) {
+        warn!("Failed to persist AI font sizes: {err:?}");
+    }
+}
+
+pub(crate) fn save_ai_thread_owner_key(room_url: &str, thread_id: &str, owner_key: &str) {
+    let Some(key) = ai_thread_owner_map_key(room_url, thread_id) else {
+        return;
+    };
+    let owner_key = owner_key.trim();
+    if owner_key.is_empty() {
+        return;
+    }
+    if let Err(err) = update_local_settings(|settings| {
+        if settings.ai_thread_owner_keys.get(&key).map(String::as_str) == Some(owner_key) {
+            return false;
+        }
+        settings
+            .ai_thread_owner_keys
+            .insert(key, owner_key.to_owned());
+        true
+    }) {
+        warn!("Failed to persist AI thread owner key: {err:?}");
+    }
+}
+
+pub(crate) fn load_ai_thread_owner_key(room_url: &str, thread_id: &str) -> Option<String> {
+    let key = ai_thread_owner_map_key(room_url, thread_id)?;
+    let path = settings_file_path().ok()?;
+    load_from_path(&path)
+        .ai_thread_owner_keys
+        .get(&key)
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn remove_ai_thread_owner_key(room_url: &str, thread_id: &str) {
+    let Some(key) = ai_thread_owner_map_key(room_url, thread_id) else {
+        return;
+    };
+    if let Err(err) = update_local_settings(|settings| {
+        settings.ai_thread_owner_keys.remove(&key).is_some()
+    }) {
+        warn!("Failed to remove AI thread owner key: {err:?}");
+    }
 }
 
 pub(crate) fn load_minimap_prefs() -> (String, i32) {
@@ -996,6 +1112,61 @@ mod tests {
         assert_eq!(
             loaded.online_room_owner_keys.get(room_url).map(String::as_str),
             Some("owner-secret-123")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_font_sizes_and_thread_owner_keys_defaults_clamping_roundtrip_and_perms() {
+        let dir = std::env::temp_dir().join(format!(
+            "rnote-local-settings-ai-fonts-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        // Legacy JSON missing the new fields gets defaults.
+        let legacy: LocalSettings = serde_json::from_str(r#"{"sidebar_show":false}"#).unwrap();
+        assert_eq!(legacy.ai_text_font_size, 13);
+        assert_eq!(legacy.ai_latex_font_size, 13);
+        assert!(legacy.ai_thread_owner_keys.is_empty());
+
+        // Legacy JSON with 0 falls back to defaults; out-of-range values clamp cleanly.
+        assert_eq!(clamp_ai_text_font_size(0), 13);
+        assert_eq!(clamp_ai_text_font_size(5), 11);
+        assert_eq!(clamp_ai_text_font_size(99), 20);
+        assert_eq!(clamp_ai_latex_font_size(0), 13);
+        assert_eq!(clamp_ai_latex_font_size(4), 10);
+        assert_eq!(clamp_ai_latex_font_size(99), 26);
+
+        let map_key = ai_thread_owner_map_key(" https://example.org/rooms/abc/ ", " thread-1 ")
+            .unwrap();
+        assert_eq!(map_key, "https://example.org/rooms/abc#thread-1");
+        assert!(ai_thread_owner_map_key("   ", "thread-1").is_none());
+        assert!(ai_thread_owner_map_key("https://example.org/rooms/abc", "  ").is_none());
+
+        let mut thread_keys = BTreeMap::new();
+        thread_keys.insert(map_key.clone(), "thread-owner-secret".to_owned());
+        let s = LocalSettings {
+            ai_text_font_size: clamp_ai_text_font_size(16),
+            ai_latex_font_size: clamp_ai_latex_font_size(19),
+            ai_thread_owner_keys: thread_keys,
+            ..Default::default()
+        };
+        save_to_path(&path, &s).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(file_mode & 0o077, 0);
+        }
+
+        let loaded = load_from_path(&path);
+        assert_eq!(loaded.ai_text_font_size, 16);
+        assert_eq!(loaded.ai_latex_font_size, 19);
+        assert_eq!(
+            loaded.ai_thread_owner_keys.get(&map_key).map(String::as_str),
+            Some("thread-owner-secret")
         );
 
         let _ = fs::remove_dir_all(&dir);

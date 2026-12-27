@@ -833,12 +833,14 @@ def make_ws_handler(server_mod):
             raw_msg = data["message"] if "message" in data else data
             thread_id = data.get("thread_id", server_mod.DEFAULT_CHAT_THREAD_ID)
             thread_title = data.get("thread_title")
+            owner_hash = data.get("owner_hash")
             try:
                 await server_mod.append_chat_message(
                     room,
                     raw_msg,
                     thread_id=thread_id,
                     thread_title=thread_title,
+                    owner_hash=owner_hash,
                     state_dir=state_dir,
                     token=room_token,
                     rooms=rooms,
@@ -1038,6 +1040,7 @@ def make_ws_handler(server_mod):
                     events_raw = [entry[2] for entry in room.events if entry[0] > since]
 
                 default_chat = server_mod._default_chat_messages(room)
+                public_chats = [server_mod._public_thread(t) for t in room.chat_threads]
                 welcome_raw = (
                     b'{"type":"welcome","peer_id":'
                     + str(peer.peer_id).encode()
@@ -1050,7 +1053,7 @@ def make_ws_handler(server_mod):
                     + b',"chat":'
                     + server_mod.dump_compact(default_chat)
                     + b',"chats":'
-                    + server_mod.dump_compact(room.chat_threads)
+                    + server_mod.dump_compact(public_chats)
                     + b',"events":['
                     + b",".join(events_raw)
                     + b"]}"

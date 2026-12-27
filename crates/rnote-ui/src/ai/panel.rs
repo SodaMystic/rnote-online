@@ -1,21 +1,22 @@
 use super::context::{self, ContextMode};
 use super::latex;
-use super::markdown::{self, MdBlock};
+use super::markdown::{self, MdBlock, TableAlign};
 use super::provider::{
     self, AiProviderKind, AiProviderProfile, ChatRequest, ChatSource, ProviderMessage,
     ReasoningEffort, StreamChunk,
 };
 use super::store::{self, ChatMessage, ChatThread, DEFAULT_THREAD_ID, DEFAULT_THREAD_TITLE};
 use crate::collaboration::{
-    self, ChatEvent, active_room_url, can_clear_room_chat, local_author_info,
+    self, ChatEvent, active_room_url, can_manage_chat_thread, local_author_info,
 };
 use crate::{RnAppWindow, RnCanvas, localsettings};
 use adw::prelude::*;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gtk4::{gdk, glib, glib::clone, pango};
+use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -158,6 +159,40 @@ fn build_string_dropdown(items: &[&str], enable_search: bool) -> gtk4::DropDown 
     dd
 }
 
+fn generate_thread_owner_pair() -> (String, String) {
+    let key = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+    (key, hash)
+}
+
+thread_local! {
+    static TEXT_FONT_CSS_PROVIDER: RefCell<Option<gtk4::CssProvider>> = const { RefCell::new(None) };
+}
+
+fn apply_text_font_css(text_size: u32) {
+    TEXT_FONT_CSS_PROVIDER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let provider = slot.get_or_insert_with(|| {
+            let p = gtk4::CssProvider::new();
+            if let Some(display) = gdk::Display::default() {
+                gtk4::style_context_add_provider_for_display(
+                    &display,
+                    &p,
+                    gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+                );
+            }
+            p
+        });
+        provider.load_from_string(&format!(
+            ".ai-chat-body-text {{ font-size: {text_size}px; }}"
+        ));
+    });
+}
+
 fn make_rich_label(markup: &str) -> gtk4::Label {
     let label = gtk4::Label::builder()
         .wrap(true)
@@ -165,6 +200,7 @@ fn make_rich_label(markup: &str) -> gtk4::Label {
         .selectable(true)
         .xalign(0.0)
         .hexpand(true)
+        .css_classes(["ai-chat-body-text"])
         .build();
     if super::markdown::is_valid_gtk_label_markup(markup) {
         label.set_markup(markup);
@@ -246,14 +282,19 @@ fn make_code_block(
     container
 }
 
-fn make_display_math_block(window: &glib::WeakRef<RnAppWindow>, tex: &str) -> gtk4::Widget {
+fn make_display_math_block(
+    window: &glib::WeakRef<RnAppWindow>,
+    tex: &str,
+    latex_font_size: u32,
+) -> gtk4::Widget {
     let is_dark = adw::StyleManager::default().is_dark();
     let fg = if is_dark {
         [0.95, 0.95, 0.96, 1.0]
     } else {
         [0.12, 0.12, 0.14, 1.0]
     };
-    let Some((tex_img, log_w, log_h)) = latex::render_display_math_texture(tex, fg, 15.5, 2.0)
+    let Some((tex_img, log_w, log_h)) =
+        latex::render_display_math_texture(tex, fg, latex_font_size as f64, 2.0)
     else {
         return make_rich_label(&latex::latex_inline_to_pango(tex)).upcast();
     };
@@ -317,10 +358,136 @@ fn make_display_math_block(window: &glib::WeakRef<RnAppWindow>, tex: &str) -> gt
     overlay.upcast()
 }
 
+fn align_to_xalign(align: TableAlign) -> f32 {
+    match align {
+        TableAlign::Left => 0.0,
+        TableAlign::Center => 0.5,
+        TableAlign::Right => 1.0,
+    }
+}
+
+fn align_to_justify(align: TableAlign) -> gtk4::Justification {
+    match align {
+        TableAlign::Left => gtk4::Justification::Left,
+        TableAlign::Center => gtk4::Justification::Center,
+        TableAlign::Right => gtk4::Justification::Right,
+    }
+}
+
+fn make_table_cell(
+    markup: &str,
+    align: TableAlign,
+    is_header: bool,
+    is_alt_row: bool,
+    is_last_row: bool,
+    wrap_text: bool,
+) -> gtk4::Box {
+    let mut classes = vec!["ai-table-cell"];
+    if is_header {
+        classes.push("ai-table-header");
+    } else if is_alt_row {
+        classes.push("ai-table-row-alt");
+    }
+    if !is_header && !is_last_row {
+        classes.push("ai-table-row-sep");
+    }
+    let cell = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .hexpand(true)
+        .css_classes(classes)
+        .build();
+
+    let label = make_rich_label(markup);
+    label.set_xalign(align_to_xalign(align));
+    label.set_justify(align_to_justify(align));
+    label.set_valign(gtk4::Align::Center);
+    label.set_wrap(wrap_text);
+    if wrap_text {
+        label.set_natural_wrap_mode(gtk4::NaturalWrapMode::None);
+    }
+    cell.append(&label);
+    cell
+}
+
+fn make_table_block(
+    headers: &[String],
+    alignments: &[TableAlign],
+    rows: &[Vec<String>],
+) -> gtk4::Widget {
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if col_count == 0 {
+        return gtk4::Box::new(gtk4::Orientation::Horizontal, 0).upcast();
+    }
+    let wrap_text = col_count <= 4;
+
+    let scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .overflow(gtk4::Overflow::Hidden)
+        .css_classes(["ai-table-box"])
+        .build();
+
+    let grid = gtk4::Grid::builder()
+        .row_spacing(0)
+        .column_spacing(0)
+        .hexpand(true)
+        .css_classes(["ai-table-grid"])
+        .build();
+
+    let mut grid_row = 0i32;
+    if !headers.is_empty() {
+        for col in 0..col_count {
+            let markup = headers.get(col).map(String::as_str).unwrap_or("");
+            let align = alignments.get(col).copied().unwrap_or(TableAlign::Left);
+            let cell = make_table_cell(markup, align, true, false, false, wrap_text);
+            grid.attach(&cell, col as i32, grid_row, 1, 1);
+        }
+        grid_row += 1;
+    }
+
+    let last_idx = rows.len().saturating_sub(1);
+    for (r_idx, row) in rows.iter().enumerate() {
+        let is_alt_row = r_idx % 2 == 1;
+        let is_last_row = r_idx == last_idx;
+        for col in 0..col_count {
+            let markup = row.get(col).map(String::as_str).unwrap_or("");
+            let align = alignments.get(col).copied().unwrap_or(TableAlign::Left);
+            let cell = make_table_cell(markup, align, false, is_alt_row, is_last_row, wrap_text);
+            grid.attach(&cell, col as i32, grid_row, 1, 1);
+        }
+        grid_row += 1;
+    }
+
+    scroller.set_child(Some(&grid));
+    scroller.upcast()
+}
+
+fn make_quote_block(markup: &str) -> gtk4::Box {
+    let box_w = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .hexpand(true)
+        .css_classes(["ai-quote-box"])
+        .build();
+    box_w.append(&make_rich_label(markup));
+    box_w
+}
+
+fn make_rule_block() -> gtk4::Separator {
+    gtk4::Separator::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .css_classes(["ai-md-rule"])
+        .build()
+}
+
 fn render_markdown_into(
     target: &gtk4::Box,
     window: &glib::WeakRef<RnAppWindow>,
     text: &str,
+    latex_font_size: u32,
 ) {
     while let Some(child) = target.first_child() {
         target.remove(&child);
@@ -337,7 +504,20 @@ fn render_markdown_into(
                 target.append(&make_code_block(window, lang.as_deref(), &code));
             }
             MdBlock::DisplayMath(tex) => {
-                target.append(&make_display_math_block(window, &tex));
+                target.append(&make_display_math_block(window, &tex, latex_font_size));
+            }
+            MdBlock::Table {
+                headers,
+                alignments,
+                rows,
+            } => {
+                target.append(&make_table_block(&headers, &alignments, &rows));
+            }
+            MdBlock::Quote(markup) => {
+                target.append(&make_quote_block(&markup));
+            }
+            MdBlock::Rule => {
+                target.append(&make_rule_block());
             }
         }
     }
@@ -435,7 +615,11 @@ fn build_reasoning_expander(text: &str) -> (gtk4::Expander, gtk4::Label) {
     (expander, label)
 }
 
-fn build_message_card(window: &glib::WeakRef<RnAppWindow>, msg: &ChatMessage) -> gtk4::Box {
+fn build_message_card(
+    window: &glib::WeakRef<RnAppWindow>,
+    msg: &ChatMessage,
+    latex_font_size: u32,
+) -> gtk4::Box {
     let is_user = msg.role == "user";
     let row = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
@@ -547,7 +731,7 @@ fn build_message_card(window: &glib::WeakRef<RnAppWindow>, msg: &ChatMessage) ->
         .spacing(6)
         .hexpand(!is_user)
         .build();
-    render_markdown_into(&body_box, window, &msg.content);
+    render_markdown_into(&body_box, window, &msg.content, latex_font_size);
     bubble.append(&body_box);
 
     if let Some(sources_row) = render_sources_row(&msg.sources) {
@@ -709,7 +893,7 @@ impl StreamingState {
         }
     }
 
-    fn flush_to_ui(&mut self, window: &glib::WeakRef<RnAppWindow>) {
+    fn flush_to_ui(&mut self, window: &glib::WeakRef<RnAppWindow>, latex_font_size: u32) {
         self.dirty = false;
         let has_content = !self.content.is_empty();
         let has_reasoning = !self.reasoning.is_empty();
@@ -720,7 +904,7 @@ impl StreamingState {
             self.reasoning_label.set_text(&self.reasoning);
         }
         if has_content {
-            render_markdown_into(&self.body_box, window, &self.content);
+            render_markdown_into(&self.body_box, window, &self.content, latex_font_size);
         }
         while let Some(child) = self.sources_container.first_child() {
             self.sources_container.remove(&child);
@@ -764,7 +948,10 @@ pub(crate) struct AiChatController {
 
     profiles: RefCell<Vec<AiProviderProfile>>,
     active_profile_id: RefCell<String>,
+    text_font_size: Cell<u32>,
+    latex_font_size: Cell<u32>,
     doc_threads: RefCell<HashMap<String, Vec<ChatThread>>>,
+    server_threads: RefCell<HashSet<(String, String)>>,
     draft_keys: RefCell<Vec<(glib::WeakRef<RnCanvas>, String)>>,
     current_thread_key: RefCell<Option<String>>,
     current_thread_id: RefCell<String>,
@@ -788,6 +975,8 @@ impl fmt::Debug for AiChatController {
 impl AiChatController {
     pub(crate) fn new(appwindow: &RnAppWindow) -> Rc<Self> {
         let (profiles, active_profile_id) = load_profiles_state();
+        let (text_font_size, latex_font_size) = localsettings::load_ai_font_sizes();
+        apply_text_font_css(text_font_size);
 
         let root = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
@@ -1170,7 +1359,10 @@ impl AiChatController {
 
             profiles: RefCell::new(profiles),
             active_profile_id: RefCell::new(active_profile_id),
+            text_font_size: Cell::new(text_font_size),
+            latex_font_size: Cell::new(latex_font_size),
             doc_threads: RefCell::new(HashMap::new()),
+            server_threads: RefCell::new(HashSet::new()),
             draft_keys: RefCell::new(Vec::new()),
             current_thread_key: RefCell::new(None),
             current_thread_id: RefCell::new(DEFAULT_THREAD_ID.to_owned()),
@@ -1234,7 +1426,8 @@ impl AiChatController {
                     ctrl.render_messages();
                 }
                 if let Some(st) = ctrl.streaming.borrow().as_ref() {
-                    st.borrow_mut().flush_to_ui(&ctrl.window);
+                    st.borrow_mut()
+                        .flush_to_ui(&ctrl.window, ctrl.latex_font_size.get());
                 }
             }
         });
@@ -1551,6 +1744,24 @@ impl AiChatController {
         } else {
             self.thread_menu_count.set_visible(false);
         }
+        self.update_clear_button();
+    }
+
+    fn update_clear_button(&self) {
+        let Some(canvas) = self.active_canvas() else {
+            self.clear_btn.set_sensitive(false);
+            self.clear_btn
+                .set_tooltip_text(Some("Нет открытого документа"));
+            return;
+        };
+        let current_tid = self.current_thread_id.borrow().clone();
+        let can_manage = can_manage_chat_thread(&canvas, &current_tid);
+        self.clear_btn.set_sensitive(can_manage);
+        self.clear_btn.set_tooltip_text(Some(if can_manage {
+            "Очистить этот чат"
+        } else {
+            "Очистить чат может только его создатель"
+        }));
     }
 
     fn rebuild_thread_popover(self: &Rc<Self>) {
@@ -1569,9 +1780,7 @@ impl AiChatController {
             return;
         };
 
-        let can_delete = self
-            .active_canvas()
-            .is_some_and(|c| can_clear_room_chat(&c));
+        let active_canvas = self.active_canvas();
         let current_id = self.current_thread_id.borrow().clone();
 
         let snapshot: Vec<(String, String, usize, i64)> = {
@@ -1689,6 +1898,9 @@ impl AiChatController {
                 ctrl_ren.prompt_rename_thread(key_ren.clone(), tid_ren.clone(), title_ren.clone());
             });
 
+            let can_delete = active_canvas
+                .as_ref()
+                .is_some_and(|c| can_manage_chat_thread(c, &tid));
             let delete_btn = gtk4::Button::builder()
                 .icon_name("user-trash-symbolic")
                 .css_classes(["flat", "circular", "ai-inline-btn", "flat-destructive-action"])
@@ -1696,7 +1908,7 @@ impl AiChatController {
                 .tooltip_text(if can_delete {
                     "Удалить чат"
                 } else {
-                    "Удалять чаты комнаты может только создатель"
+                    "Удалить чат может только его создатель"
                 })
                 .valign(gtk4::Align::Center)
                 .build();
@@ -1733,17 +1945,28 @@ impl AiChatController {
             sort_threads_newest_first(list);
             save_or_delete_threads(&doc_key, list);
         }
+        if let Some(url) = active_room_url(&canvas)
+            && let Ok(mut val) = serde_json::to_value(&thread)
+        {
+            let (owner_key, owner_hash) = generate_thread_owner_pair();
+            localsettings::save_ai_thread_owner_key(&url, &thread.id, &owner_key);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "owner_hash".to_owned(),
+                    serde_json::Value::String(owner_hash),
+                );
+            }
+            collaboration::create_room_chat_thread(&canvas, val);
+            self.server_threads
+                .borrow_mut()
+                .insert((url, thread.id.clone()));
+        }
+
         *self.current_thread_key.borrow_mut() = Some(doc_key);
         *self.current_thread_id.borrow_mut() = thread_id;
         self.refresh_thread_switcher();
         self.render_messages();
         self.focus_composer();
-
-        if active_room_url(&canvas).is_some()
-            && let Ok(val) = serde_json::to_value(&thread)
-        {
-            collaboration::create_room_chat_thread(&canvas, val);
-        }
     }
 
     fn prompt_rename_thread(
@@ -1829,9 +2052,9 @@ impl AiChatController {
         let Some(canvas) = self.active_canvas() else {
             return;
         };
-        if !can_clear_room_chat(&canvas) {
+        if !can_manage_chat_thread(&canvas, &thread_id) {
             window.overlays().dispatch_toast_text(
-                "Удалять чаты комнаты может только создатель",
+                "Удалить чат может только его создатель",
                 Some(Duration::from_secs(4)),
             );
             return;
@@ -1914,18 +2137,6 @@ impl AiChatController {
             self.status_badge.remove_css_class("online");
         }
 
-        let can_clear = can_clear_room_chat(&canvas);
-        self.clear_btn.set_sensitive(can_clear);
-        self.clear_btn.set_tooltip_text(Some(if can_clear {
-            if is_online {
-                "Очистить текущий чат комнаты"
-            } else {
-                "Очистить текущий чат"
-            }
-        } else {
-            "Очистить чат может только создатель комнаты"
-        }));
-
         let new_key = self.thread_key_for_canvas(&canvas);
         let key_changed = self.current_thread_key.borrow().as_deref() != Some(new_key.as_str());
         if key_changed {
@@ -1934,6 +2145,8 @@ impl AiChatController {
             self.sync_current_thread_id_for_doc(&new_key);
             self.refresh_thread_switcher();
             self.render_messages();
+        } else {
+            self.update_clear_button();
         }
     }
 
@@ -1949,6 +2162,12 @@ impl AiChatController {
                     .iter()
                     .filter_map(|v| serde_json::from_value::<ChatThread>(v.clone()).ok())
                     .collect();
+                {
+                    let mut st = self.server_threads.borrow_mut();
+                    for t in &parsed {
+                        st.insert((doc_key.clone(), t.id.clone()));
+                    }
+                }
                 let mut docs = self.doc_threads.borrow_mut();
                 let list = docs.entry(doc_key.clone()).or_default();
                 let changed = store::merge_threads(list, parsed);
@@ -1973,6 +2192,9 @@ impl AiChatController {
                 if parsed.is_empty() {
                     return;
                 }
+                self.server_threads
+                    .borrow_mut()
+                    .insert((doc_key.clone(), DEFAULT_THREAD_ID.to_owned()));
                 let mut docs = self.doc_threads.borrow_mut();
                 let list = docs.entry(doc_key.clone()).or_default();
                 let now = parsed
@@ -2006,6 +2228,9 @@ impl AiChatController {
                 let Ok(thread) = serde_json::from_value::<ChatThread>(raw_thread.clone()) else {
                     return;
                 };
+                self.server_threads
+                    .borrow_mut()
+                    .insert((doc_key.clone(), thread.id.clone()));
                 let mut docs = self.doc_threads.borrow_mut();
                 let list = docs.entry(doc_key.clone()).or_default();
                 let changed = store::merge_threads(list, [thread]);
@@ -2035,6 +2260,9 @@ impl AiChatController {
             }
             ChatEvent::ThreadDeleted { thread_id } => {
                 let tid = normalize_thread_id(thread_id);
+                self.server_threads
+                    .borrow_mut()
+                    .remove(&(doc_key.clone(), tid.clone()));
                 let mut docs = self.doc_threads.borrow_mut();
                 let list = docs.entry(doc_key.clone()).or_default();
                 let before = list.len();
@@ -2060,6 +2288,9 @@ impl AiChatController {
                     return;
                 };
                 let tid = normalize_thread_id(thread_id);
+                self.server_threads
+                    .borrow_mut()
+                    .insert((doc_key.clone(), tid.clone()));
                 let mut docs = self.doc_threads.borrow_mut();
                 let list = docs.entry(doc_key.clone()).or_default();
                 let msg_ts = msg.created_at;
@@ -2103,6 +2334,7 @@ impl AiChatController {
                         }
                     }
                     None => {
+                        self.server_threads.borrow_mut().retain(|(k, _)| k != &doc_key);
                         list.clear();
                         let _ = store::delete_thread_storage(&doc_key);
                         let next_tid = if is_current_doc && current_tid != DEFAULT_THREAD_ID {
@@ -2145,6 +2377,7 @@ impl AiChatController {
             })
             .map(|s| s.borrow().card.clone());
 
+        let latex_font_size = self.latex_font_size.get();
         let msg_count = if let Some(key) = current_key.as_deref() {
             let docs = self.doc_threads.borrow();
             if let Some(messages) = docs
@@ -2153,7 +2386,8 @@ impl AiChatController {
                 .map(|t| &t.messages)
             {
                 for msg in messages {
-                    self.feed_box.append(&build_message_card(&self.window, msg));
+                    self.feed_box
+                        .append(&build_message_card(&self.window, msg, latex_font_size));
                 }
                 messages.len()
             } else {
@@ -2190,6 +2424,7 @@ impl AiChatController {
         doc_key: &str,
         thread_id: &str,
         auto_title: Option<&str>,
+        owner_hash: Option<&str>,
         msg: ChatMessage,
         sync_canvas: Option<&RnCanvas>,
     ) {
@@ -2245,7 +2480,13 @@ impl AiChatController {
             && active_room_url(canvas).is_some()
             && let Ok(json_val) = serde_json::to_value(&msg)
         {
-            collaboration::send_chat_message(canvas, &tid, renamed_title.as_deref(), json_val);
+            collaboration::send_chat_message(
+                canvas,
+                &tid,
+                renamed_title.as_deref(),
+                owner_hash,
+                json_val,
+            );
             if let Some(title) = renamed_title.as_deref() {
                 collaboration::rename_room_chat_thread(canvas, &tid, title);
             }
@@ -2348,6 +2589,36 @@ impl AiChatController {
             needs_title.then(|| store::auto_title_from_prompt(&prompt))
         };
 
+        let owner_hash = if let Some(url) = active_room_url(&canvas) {
+            let existing_msg_count = {
+                let docs = self.doc_threads.borrow();
+                docs.get(&thread_key)
+                    .and_then(|list| list.iter().find(|t| t.id == thread_id))
+                    .map(|t| t.messages.len())
+                    .unwrap_or(0)
+            };
+            let known_on_server = self
+                .server_threads
+                .borrow()
+                .contains(&(url.clone(), thread_id.clone()));
+            if existing_msg_count == 0
+                && !known_on_server
+                && localsettings::load_ai_thread_owner_key(&url, &thread_id).is_none()
+                && !can_manage_chat_thread(&canvas, &thread_id)
+            {
+                let (key, hash) = generate_thread_owner_pair();
+                localsettings::save_ai_thread_owner_key(&url, &thread_id, &key);
+                self.server_threads
+                    .borrow_mut()
+                    .insert((url, thread_id.clone()));
+                Some(hash)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let (author, author_color) = local_author_info(&canvas);
         let user_msg = ChatMessage {
             id: uuid::Uuid::new_v4().to_string(),
@@ -2365,6 +2636,7 @@ impl AiChatController {
             &thread_key,
             &thread_id,
             auto_title.as_deref(),
+            owner_hash.as_deref(),
             user_msg,
             Some(&canvas),
         );
@@ -2420,7 +2692,7 @@ impl AiChatController {
                             let mut st = st_ref.borrow_mut();
                             st.flush_scheduled = false;
                             if st.dirty {
-                                st.flush_to_ui(&ctrl_ref.window);
+                                st.flush_to_ui(&ctrl_ref.window, ctrl_ref.latex_font_size.get());
                                 if ctrl_ref.current_thread_key.borrow().as_deref()
                                     == Some(key_ref.as_str())
                                     && *ctrl_ref.current_thread_id.borrow() == tid_ref
@@ -2444,7 +2716,9 @@ impl AiChatController {
             .await;
 
             // Finalize UI state before adding final message
-            stream_state.borrow_mut().flush_to_ui(&ctrl.window);
+            stream_state
+                .borrow_mut()
+                .flush_to_ui(&ctrl.window, ctrl.latex_font_size.get());
             *ctrl.streaming.borrow_mut() = None;
             *ctrl.in_flight_cancel.borrow_mut() = None;
             ctrl.set_streaming_ui(false);
@@ -2474,6 +2748,7 @@ impl AiChatController {
                         ctrl.append_local_message(
                             &thread_key,
                             &thread_id,
+                            None,
                             None,
                             assistant_msg,
                             canvas_opt.as_ref(),
@@ -2550,15 +2825,15 @@ impl AiChatController {
         let Some(canvas) = window.active_tab_canvas() else {
             return;
         };
-        if !can_clear_room_chat(&canvas) {
+        let target_tid = self.current_thread_id.borrow().clone();
+        if !can_manage_chat_thread(&canvas, &target_tid) {
             window.overlays().dispatch_toast_text(
-                "Очистить чат может только создатель комнаты",
+                "Очистить чат может только его создатель",
                 Some(Duration::from_secs(4)),
             );
             return;
         }
         let is_online = active_room_url(&canvas).is_some();
-        let target_tid = self.current_thread_id.borrow().clone();
         let body = if is_online {
             "Сообщения текущего чата будут очищены для всех участников комнаты."
         } else {
@@ -2619,7 +2894,7 @@ impl AiChatController {
         let dialog = adw::Dialog::builder()
             .title("Настройки ИИ")
             .content_width(480)
-            .content_height(620)
+            .content_height(640)
             .build();
 
         let toolbar_view = adw::ToolbarView::new();
@@ -2732,11 +3007,25 @@ impl AiChatController {
             .spacing(4)
             .margin_top(12)
             .build();
+        let sys_prompt_header = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .build();
         let sys_prompt_label = gtk4::Label::builder()
             .label("Системный промпт")
             .xalign(0.0)
+            .hexpand(true)
+            .valign(gtk4::Align::Center)
             .css_classes(["heading", "caption"])
             .build();
+        let sys_prompt_reset_btn = gtk4::Button::builder()
+            .label("Сбросить")
+            .css_classes(["flat", "ai-inline-btn"])
+            .tooltip_text("Восстановить системный промпт по умолчанию")
+            .valign(gtk4::Align::Center)
+            .build();
+        sys_prompt_header.append(&sys_prompt_label);
+        sys_prompt_header.append(&sys_prompt_reset_btn);
         let sys_prompt_scroller = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -2752,10 +3041,36 @@ impl AiChatController {
             .right_margin(10)
             .build();
         sys_prompt_scroller.set_child(Some(&sys_prompt_view));
-        sys_prompt_box.append(&sys_prompt_label);
+        sys_prompt_box.append(&sys_prompt_header);
         sys_prompt_box.append(&sys_prompt_scroller);
         defaults_group.add(&sys_prompt_box);
         page.add(&defaults_group);
+
+        // Group 5: Chat appearance
+        let appearance_group = adw::PreferencesGroup::builder()
+            .title("Оформление чата")
+            .build();
+        let text_size_row = adw::SpinRow::with_range(11.0, 20.0, 1.0);
+        text_size_row.set_title("Размер текста (px)");
+        text_size_row.set_value(self.text_font_size.get() as f64);
+        text_size_row.set_numeric(true);
+        let latex_size_row = adw::SpinRow::with_range(10.0, 26.0, 1.0);
+        latex_size_row.set_title("Размер формул LaTeX (px)");
+        latex_size_row.set_value(self.latex_font_size.get() as f64);
+        latex_size_row.set_numeric(true);
+        appearance_group.add(&text_size_row);
+        appearance_group.add(&latex_size_row);
+        page.add(&appearance_group);
+
+        sys_prompt_reset_btn.connect_clicked(clone!(
+            #[weak]
+            sys_prompt_view,
+            move |_| {
+                sys_prompt_view
+                    .buffer()
+                    .set_text(provider::DEFAULT_SYSTEM_PROMPT);
+            }
+        ));
 
         toolbar_view.set_content(Some(&page));
         dialog.set_child(Some(&toolbar_view));
@@ -3033,9 +3348,19 @@ impl AiChatController {
                 let new_profiles = draft_profiles.borrow().clone();
                 let new_active = draft_active_id.borrow().clone();
                 save_profiles_state(&new_profiles, &new_active);
+                let new_text_size = (text_size_row.value().round() as u32).clamp(11, 20);
+                let new_latex_size = (latex_size_row.value().round() as u32).clamp(10, 26);
+                localsettings::save_ai_font_sizes(new_text_size, new_latex_size);
+                ctrl.text_font_size.set(new_text_size);
+                ctrl.latex_font_size.set(new_latex_size);
+                apply_text_font_css(new_text_size);
                 *ctrl.profiles.borrow_mut() = new_profiles;
                 *ctrl.active_profile_id.borrow_mut() = new_active;
                 ctrl.sync_controls_from_active_profile();
+                ctrl.render_messages();
+                if let Some(st) = ctrl.streaming.borrow().as_ref() {
+                    st.borrow_mut().flush_to_ui(&ctrl.window, new_latex_size);
+                }
                 dialog.close();
                 if let Some(win) = ctrl.window.upgrade() {
                     win.overlays().dispatch_toast_text(

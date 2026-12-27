@@ -104,11 +104,22 @@ pub(crate) fn active_room_url(canvas: &RnCanvas) -> Option<String> {
         .map(|session| session.url.clone())
 }
 
-pub(crate) fn can_clear_room_chat(canvas: &RnCanvas) -> bool {
+fn resolve_chat_thread_owner_key(room_url: &str, thread_id: &str) -> Option<String> {
+    let tid = thread_id.trim();
+    if let Some(key) = crate::localsettings::load_ai_thread_owner_key(room_url, tid) {
+        return Some(key);
+    }
+    if tid == crate::ai::store::DEFAULT_THREAD_ID {
+        return crate::localsettings::load_online_room_owner_key(room_url);
+    }
+    None
+}
+
+pub(crate) fn can_manage_chat_thread(canvas: &RnCanvas, thread_id: &str) -> bool {
     let Some(url) = active_room_url(canvas) else {
         return true;
     };
-    crate::localsettings::load_online_room_owner_key(&url).is_some()
+    resolve_chat_thread_owner_key(&url, thread_id).is_some()
 }
 
 pub(crate) fn local_author_info(canvas: &RnCanvas) -> (String, String) {
@@ -296,6 +307,7 @@ pub(crate) fn send_chat_message(
     canvas: &RnCanvas,
     thread_id: &str,
     thread_title: Option<&str>,
+    owner_hash: Option<&str>,
     message: Value,
 ) {
     let Some((url, ws_handle, ws_ready, http_fallback, running)) = session_chat_target(canvas) else {
@@ -306,6 +318,10 @@ pub(crate) fn send_chat_message(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let owner_hash_owned = owner_hash
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     if ws_ready
         && !http_fallback
         && let Some(handle) = ws_handle
@@ -313,6 +329,7 @@ pub(crate) fn send_chat_message(
         match ws_proto::encode_client_control(&ws_proto::ClientControl::ChatAppend {
             thread_id: Some(tid.clone()),
             thread_title: title_owned.clone(),
+            owner_hash: owner_hash_owned.clone(),
             message: message.clone(),
         }) {
             Ok(json) => {
@@ -333,6 +350,9 @@ pub(crate) fn send_chat_message(
     obj.insert("thread_id".to_owned(), Value::String(tid.clone()));
     if let Some(title) = title_owned {
         obj.insert("thread_title".to_owned(), Value::String(title));
+    }
+    if let Some(hash) = owner_hash_owned {
+        obj.insert("owner_hash".to_owned(), Value::String(hash));
     }
     obj.insert("message".to_owned(), message.clone());
     let payload = Value::Object(obj);
@@ -473,14 +493,14 @@ pub(crate) fn delete_room_chat_thread(canvas: &RnCanvas, thread_id: &str) {
     let Some((url, ws_handle, ws_ready, http_fallback, running)) = session_chat_target(canvas) else {
         return;
     };
-    let Some(owner_key) = crate::localsettings::load_online_room_owner_key(&url) else {
-        tracing::debug!("Skipping room chat thread delete: no local owner key for room");
-        return;
-    };
     let tid = thread_id.trim();
     if tid.is_empty() {
         return;
     }
+    let Some(owner_key) = resolve_chat_thread_owner_key(&url, tid) else {
+        tracing::debug!("Skipping room chat thread delete: no local owner key for thread");
+        return;
+    };
     let tid = tid.to_owned();
     if ws_ready
         && !http_fallback
@@ -514,6 +534,7 @@ pub(crate) fn delete_room_chat_thread(canvas: &RnCanvas, thread_id: &str) {
         let agent = build_http_agent();
         match post_json_status_ok(agent, delete_url, body).await {
             Ok(()) => {
+                crate::localsettings::remove_ai_thread_owner_key(&url, &tid);
                 if running.get()
                     && let Some(canvas) = weak_canvas.upgrade()
                 {
@@ -531,14 +552,18 @@ pub(crate) fn clear_room_chat(canvas: &RnCanvas, thread_id: Option<&str>) {
     let Some((url, ws_handle, ws_ready, http_fallback, running)) = session_chat_target(canvas) else {
         return;
     };
-    let Some(owner_key) = crate::localsettings::load_online_room_owner_key(&url) else {
-        tracing::debug!("Skipping room chat clear: no local owner key for room");
-        return;
-    };
     let tid_opt = thread_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let owner_key = match tid_opt.as_deref() {
+        Some(tid) => resolve_chat_thread_owner_key(&url, tid),
+        None => crate::localsettings::load_online_room_owner_key(&url),
+    };
+    let Some(owner_key) = owner_key else {
+        tracing::debug!("Skipping room chat clear: no local owner key");
+        return;
+    };
     if ws_ready
         && !http_fallback
         && let Some(handle) = ws_handle
@@ -2581,7 +2606,7 @@ async fn run_ws_session(
                                 }
                                 403 if seq.is_none() => {
                                     let toast = if message.is_empty() {
-                                        "Очистить или удалить чат комнаты может только её создатель"
+                                        "Очистить или удалить этот чат может только его создатель"
                                     } else {
                                         "Недостаточно прав для этого действия с чатом комнаты"
                                     };
@@ -2629,6 +2654,7 @@ async fn run_ws_session(
                             chat_events.push(ChatEvent::ThreadRenamed { thread_id, title });
                         }
                         ws_proto::ServerControl::ChatThreadDeleted { thread_id } => {
+                            crate::localsettings::remove_ai_thread_owner_key(url, &thread_id);
                             chat_events.push(ChatEvent::ThreadDeleted { thread_id });
                         }
                     },

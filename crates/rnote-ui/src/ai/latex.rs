@@ -11,13 +11,16 @@ const MAX_SURFACE_H: i32 = 1200;
 const MIN_FONT_SIZE: f64 = 7.0;
 const TEXT_FONT_FAMILY: &str = "DejaVu Serif";
 const MATH_FONT_FAMILY: &str = "DejaVu Math TeX Gyre";
+const PANGO_SUP_OPEN: &str = "<span size='x-small' rise='2800'>";
+const PANGO_SUB_OPEN: &str = "<span size='x-small' rise='-1800'>";
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
 /// Converts inline LaTeX math into guaranteed-valid Pango markup using Unicode
-/// symbols and `<i>`, `<b>`, `<sup>`, `<sub>` tags.
+/// symbols and `<i>`, `<b>`, `<span>` tags (using gentler `rise` values for
+/// super/subscripts so GTK line boxes do not clip them).
 ///
 /// Every literal character is escaped via [`glib::markup_escape_text`], and
 /// every XML tag is opened and closed within the same AST frame, so even
@@ -85,7 +88,7 @@ pub(crate) fn render_display_math_texture(
     drop(measure_surface);
 
     let pad_x = (font_size * 0.55).clamp(6.0, 14.0);
-    let pad_y = (font_size * 0.35).clamp(4.0, 10.0);
+    let pad_y = (font_size * 0.42).clamp(5.0, 12.0);
     let line_gap = font_size * 0.45;
 
     let max_line_w = laid_out
@@ -1755,9 +1758,9 @@ fn render_atom_to_pango(atom: &Atom, out: &mut String) {
         }
         Atom::Sqrt { index, body } => {
             if let Some(idx) = index {
-                out.push_str("<sup>");
+                out.push_str(PANGO_SUP_OPEN);
                 render_atom_to_pango(idx, out);
-                out.push_str("</sup>");
+                out.push_str("</span>");
             }
             out.push('√');
             if body.is_simple_inline() {
@@ -1771,27 +1774,27 @@ fn render_atom_to_pango(atom: &Atom, out: &mut String) {
         Atom::Scripts { base, sub, sup } => {
             render_atom_to_pango(base, out);
             if let Some(s) = sub {
-                out.push_str("<sub>");
+                out.push_str(PANGO_SUB_OPEN);
                 render_atom_to_pango(s, out);
-                out.push_str("</sub>");
+                out.push_str("</span>");
             }
             if let Some(p) = sup {
-                out.push_str("<sup>");
+                out.push_str(PANGO_SUP_OPEN);
                 render_atom_to_pango(p, out);
-                out.push_str("</sup>");
+                out.push_str("</span>");
             }
         }
         Atom::BigOp { sym, sub, sup, .. } => {
             out.push_str(&glib::markup_escape_text(sym));
             if let Some(s) = sub {
-                out.push_str("<sub>");
+                out.push_str(PANGO_SUB_OPEN);
                 render_atom_to_pango(s, out);
-                out.push_str("</sub>");
+                out.push_str("</span>");
             }
             if let Some(p) = sup {
-                out.push_str("<sup>");
+                out.push_str(PANGO_SUP_OPEN);
                 render_atom_to_pango(p, out);
-                out.push_str("</sup>");
+                out.push_str("</span>");
             }
         }
         Atom::Delim { left, right, body } => {
@@ -3319,11 +3322,20 @@ mod tests {
         let p = latex_inline_to_pango(r"\alpha + x^{2} + y_{i} + \mathbb{R} + \sin(x) + \mathbf{v}");
         assert!(is_valid_gtk_label_markup(&p), "invalid: {p}");
         assert!(p.contains("α"));
-        assert!(p.contains("<sup>2</sup>"));
-        assert!(p.contains("<sub><i>i</i></sub>"));
+        assert!(p.contains("<span size='x-small' rise='2800'>2</span>"));
+        assert!(p.contains("<span size='x-small' rise='-1800'><i>i</i></span>"));
         assert!(p.contains("ℝ"));
         assert!(p.contains("sin"));
         assert!(p.contains("<b>v</b>"));
+
+        let comb = latex_inline_to_pango(r"C_{12}^9");
+        assert!(is_valid_gtk_label_markup(&comb), "invalid: {comb}");
+        assert!(comb.contains("<span size='x-small' rise='-1800'>12</span>"));
+        assert!(comb.contains("<span size='x-small' rise='2800'>9</span>"));
+
+        let euler = latex_inline_to_pango(r"e^{i\pi} + 1 = 0");
+        assert!(is_valid_gtk_label_markup(&euler), "invalid: {euler}");
+        assert!(euler.contains("<span size='x-small' rise='2800'><i>i</i><i>π</i></span>"));
 
         let frac = latex_inline_to_pango(r"\frac{a}{b}");
         assert!(is_valid_gtk_label_markup(&frac));

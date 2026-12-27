@@ -578,3 +578,57 @@ toast {
 .ai-thread-check {
     color: @accent_color;
 }
+
+/* Rich Markdown blocks: tables, blockquotes, horizontal rules */
+.ai-table-box {
+    border-radius: 10px;
+    border: 1px solid alpha(@borders, 0.45);
+    background-color: alpha(currentColor, 0.025);
+    margin-top: 2px;
+    margin-bottom: 2px;
+}
+
+.ai-table-grid {
+    background-color: transparent;
+}
+
+.ai-table-cell {
+    padding: 6px 10px;
+}
+
+.ai-table-header {
+    background-color: alpha(currentColor, 0.06);
+    border-bottom: 1px solid alpha(@borders, 0.7);
+}
+
+.ai-table-header > label {
+    font-weight: 700;
+}
+
+.ai-table-row-alt {
+    background-color: alpha(currentColor, 0.025);
+}
+
+.ai-table-row-sep {
+    border-bottom: 1px solid alpha(@borders, 0.35);
+}
+
+.ai-quote-box {
+    border-left: 3px solid alpha(@accent_color, 0.7);
+    background-color: alpha(@accent_bg_color, 0.06);
+    border-radius: 0 8px 8px 0;
+    padding: 6px 10px;
+    margin-top: 2px;
+    margin-bottom: 2px;
+}
+
+.ai-quote-box > label {
+    color: alpha(@view_fg_color, 0.82);
+}
+
+.ai-md-rule {
+    margin-top: 6px;
+    margin-bottom: 6px;
+    min-height: 1px;
+    background-color: alpha(@borders, 0.55);
+}

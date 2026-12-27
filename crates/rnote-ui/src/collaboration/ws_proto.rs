@@ -208,6 +208,8 @@ pub(crate) enum ClientControl {
         thread_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_hash: Option<String>,
         message: Value,
     },
     #[serde(rename = "chat_clear")]
@@ -1234,10 +1236,11 @@ mod tests {
             "messages": [sample_msg.clone()],
         });
 
-        // Client -> Server chat_append (with & without thread metadata)
+        // Client -> Server chat_append (with & without thread metadata & owner_hash)
         let append = ClientControl::ChatAppend {
             thread_id: Some("thread-1".to_owned()),
             thread_title: Some("Физика".to_owned()),
+            owner_hash: Some("sha256-deadbeef".to_owned()),
             message: sample_msg.clone(),
         };
         let encoded_append = encode_client_control(&append).unwrap();
@@ -1245,6 +1248,7 @@ mod tests {
         assert_eq!(append_json["type"], "chat_append");
         assert_eq!(append_json["thread_id"], "thread-1");
         assert_eq!(append_json["thread_title"], "Физика");
+        assert_eq!(append_json["owner_hash"], "sha256-deadbeef");
         assert_eq!(append_json["message"], sample_msg);
         assert_eq!(
             serde_json::from_str::<ClientControl>(&encoded_append).unwrap(),
@@ -1254,12 +1258,14 @@ mod tests {
         let append_legacy = ClientControl::ChatAppend {
             thread_id: None,
             thread_title: None,
+            owner_hash: None,
             message: sample_msg.clone(),
         };
         let encoded_append_legacy = encode_client_control(&append_legacy).unwrap();
         let append_legacy_json: Value = serde_json::from_str(&encoded_append_legacy).unwrap();
         assert!(append_legacy_json.get("thread_id").is_none());
         assert!(append_legacy_json.get("thread_title").is_none());
+        assert!(append_legacy_json.get("owner_hash").is_none());
         assert_eq!(
             serde_json::from_str::<ClientControl>(&encoded_append_legacy).unwrap(),
             append_legacy
