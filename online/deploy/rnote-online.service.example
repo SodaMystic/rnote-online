@@ -1,0 +1,13 @@
+[Unit]
+Description=Rnote Online room server
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/rnote-online/online
+ExecStart=%h/rnote-online/online/run-server.sh --host 127.0.0.1 --port 8787
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,3 +1,7 @@
 .venv/
 __pycache__/
 rooms_data/
+deploy/*.conf
+!deploy/*.example.conf
+deploy/*.service
+!deploy/*.service.example
