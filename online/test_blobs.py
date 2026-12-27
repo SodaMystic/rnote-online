@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import os
 import stat
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,17 +10,26 @@ from unittest import mock
 
 import server
 from aiohttp.test_utils import TestClient, TestServer
-from server import ROOMS, _PNG_MAGIC, _JPEG_MAGIC, _delete_room_blobs_dir, _room_blobs_dir, make_app
+from server import BLOB_CACHE, ROOMS, _PNG_MAGIC, _JPEG_MAGIC, _delete_room_blobs_dir, _room_blobs_dir, make_app
 from yarl import URL
 
 
-def _make_png(payload: bytes = b"test-png-data") -> tuple[bytes, str]:
-    data = _PNG_MAGIC + payload
+def _make_png(payload: bytes = b"test-png-data", *, width: int = 1, height: int = 1) -> tuple[bytes, str]:
+    ihdr_data = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    ihdr_chunk = struct.pack(">I", 13) + b"IHDR" + ihdr_data + b"\x00\x00\x00\x00"
+    data = _PNG_MAGIC + ihdr_chunk + payload
     return data, hashlib.sha256(data).hexdigest()
 
 
-def _make_jpeg(payload: bytes = b"test-jpeg-data") -> tuple[bytes, str]:
-    data = _JPEG_MAGIC + payload
+def _make_jpeg(
+    payload: bytes = b"test-jpeg-data",
+    *,
+    width: int = 1,
+    height: int = 1,
+    sof_marker: int = 0xC0,
+) -> tuple[bytes, str]:
+    sof = bytes([0xFF, sof_marker]) + struct.pack(">HBHHBBBB", 11, 8, height, width, 1, 1, 0x11, 0)
+    data = b"\xff\xd8" + sof + payload
     return data, hashlib.sha256(data).hexdigest()
 
 
@@ -326,6 +336,56 @@ class BlobsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(resp.status, 404)
 
+    async def test_blob_dimension_validation(self):
+        # Oversized PNG dimensions -> 413
+        for w, h in ((8193, 1), (1, 8193), (5000, 5000)):
+            data, bid = _make_png(b"x", width=w, height=h)
+            resp = await self.client.put(f"{self.room_path}/blobs/{bid}", data=data)
+            self.assertEqual(resp.status, 413, f"Expected 413 for PNG {w}x{h}")
+
+        # Zero PNG dimensions -> 400
+        for w, h in ((0, 10), (10, 0)):
+            data, bid = _make_png(b"x", width=w, height=h)
+            resp = await self.client.put(f"{self.room_path}/blobs/{bid}", data=data)
+            self.assertEqual(resp.status, 400, f"Expected 400 for PNG {w}x{h}")
+
+        # Corrupt/truncated PNG & JPEG headers -> 400
+        for corrupt in (
+            _PNG_MAGIC + b"short",
+            _PNG_MAGIC + struct.pack(">I", 13) + b"IDAT" + b"\x00" * 17,
+            _JPEG_MAGIC + b"not-markers",
+            b"\xff\xd8\xff\xda\x00\x02",  # SOS before SOF
+        ):
+            bid = hashlib.sha256(corrupt).hexdigest()
+            resp = await self.client.put(f"{self.room_path}/blobs/{bid}", data=corrupt)
+            self.assertEqual(resp.status, 400)
+
+        # Oversized JPEG SOF0 -> 413
+        bad_jpg, bad_jpg_id = _make_jpeg(b"", width=9000, height=10)
+        resp = await self.client.put(f"{self.room_path}/blobs/{bad_jpg_id}", data=bad_jpg)
+        self.assertEqual(resp.status, 413)
+
+        # Valid JPEG with DHT segment before SOF2 (progressive) -> 201
+        dht = b"\xff\xc4" + struct.pack(">H", 4) + b"\x00\x00"
+        sof2 = b"\xff\xc2" + struct.pack(">HBHHBBBB", 11, 8, 128, 256, 1, 1, 0x11, 0)
+        prog_jpg = b"\xff\xd8" + dht + sof2
+        prog_id = hashlib.sha256(prog_jpg).hexdigest()
+        resp = await self.client.put(f"{self.room_path}/blobs/{prog_id}", data=prog_jpg)
+        self.assertEqual(resp.status, 201)
+
+    async def test_missing_blob_head_get_does_not_extend_ttl(self):
+        room = self.app[ROOMS][self.token]
+        room.touched -= 100.0
+        room.updated_at -= 100.0
+        t_before = room.touched
+        u_before = room.updated_at
+
+        missing_id = "0" * 64
+        self.assertEqual((await self.client.head(f"{self.room_path}/blobs/{missing_id}")).status, 404)
+        self.assertEqual((await self.client.get(f"{self.room_path}/blobs/{missing_id}")).status, 404)
+        self.assertEqual(room.touched, t_before)
+        self.assertEqual(room.updated_at, u_before)
+
 
 class BlobsPersistenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_persistence_across_restart_and_cleanup(self):
@@ -374,7 +434,8 @@ class BlobsPersistenceTest(unittest.IsolatedAsyncioTestCase):
             await client2.start_server()
             try:
                 room = app2[ROOMS][token]
-                self.assertEqual(set(room.blobs.keys()), {png_id, jpeg_id})
+                self.assertEqual(set(room.blob_meta.keys()), {png_id, jpeg_id})
+                self.assertEqual(room.blobs, {})
                 self.assertEqual(room.blobs_bytes, len(png_bytes) + len(jpeg_bytes))
 
                 get_png = await client2.get(f"/rooms/{token}/blobs/{png_id}")
@@ -400,6 +461,34 @@ class BlobsPersistenceTest(unittest.IsolatedAsyncioTestCase):
             # Cleanup removes the entire blobs dir
             _delete_room_blobs_dir(state_dir, token)
             self.assertFalse(blobs_dir.exists())
+
+    async def test_disk_backed_blob_lru_cache_eviction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            app = make_app(state_dir=state_dir)
+            b1, id1 = _make_png(b"1" * 200)
+            b2, id2 = _make_png(b"2" * 200)
+            app[BLOB_CACHE].max_bytes = len(b1) + 10
+
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            try:
+                resp = await client.post(
+                    "/rooms", json={"protocol": 1, "document": {}, "strokes": {}}
+                )
+                token = (await resp.json())["room"]
+                self.assertEqual((await client.put(f"/rooms/{token}/blobs/{id1}", data=b1)).status, 201)
+                self.assertEqual((await client.put(f"/rooms/{token}/blobs/{id2}", data=b2)).status, 201)
+                # Cache holds only b2 after b1 is evicted, yet room.blobs is empty.
+                self.assertEqual(app[ROOMS][token].blobs, {})
+                self.assertIsNone(app[BLOB_CACHE].get((token, id1)))
+                self.assertIsNotNone(app[BLOB_CACHE].get((token, id2)))
+                # GET b1 reloads cleanly from disk.
+                got1 = await client.get(f"/rooms/{token}/blobs/{id1}")
+                self.assertEqual(got1.status, 200)
+                self.assertEqual(await got1.read(), b1)
+            finally:
+                await client.close()
 
 
 if __name__ == "__main__":

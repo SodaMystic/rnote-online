@@ -222,13 +222,12 @@ pub(crate) fn brush_sample(canvas: &RnCanvas, element: Element, state: PenState,
             component(color.a),
         ];
         let hex = format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2]);
-        let is_highlighter = rgba[3] < 250
-            || canvas
-                .root()
-                .and_downcast::<RnAppWindow>()
-                .is_some_and(|w| {
-                    w.engine_config().read().pens_config.brush_config.style == BrushStyle::Marker
-                });
+        let is_highlighter = canvas
+            .root()
+            .and_downcast::<RnAppWindow>()
+            .is_some_and(|w| {
+                w.engine_config().read().pens_config.brush_config.style == BrushStyle::Marker
+            });
         let flags = if is_highlighter { FLAG_HIGHLIGHTER } else { 0 };
         let active = ActiveBrush::new(
             key,

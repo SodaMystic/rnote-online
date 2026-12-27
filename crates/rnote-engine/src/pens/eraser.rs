@@ -158,18 +158,32 @@ impl PenBehaviour for Eraser {
     }
 }
 
+fn clamped_eraser_radius(bounds: Aabb, zoom: f64) -> Option<f64> {
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let doc_radius = bounds.half_extents().x.min(bounds.half_extents().y);
+    if !doc_radius.is_finite() || doc_radius <= 0.0 {
+        return None;
+    }
+    Some((doc_radius * zoom).clamp(2.0, 300.0) / zoom)
+}
+
 impl DrawableOnDoc for Eraser {
     fn bounds_on_doc(&self, engine_view: &EngineView) -> Option<Aabb> {
-        match &self.state {
-            EraserState::Up => None,
-            EraserState::Proximity(current_element) | EraserState::Down(current_element) => Some(
-                engine_view
-                    .config
-                    .pens_config
-                    .eraser_config
-                    .eraser_bounds(*current_element),
-            ),
-        }
+        let EraserState::Down(current_element) = &self.state else {
+            return None;
+        };
+        let bounds = engine_view
+            .config
+            .pens_config
+            .eraser_config
+            .eraser_bounds(*current_element);
+        let radius = clamped_eraser_radius(bounds, engine_view.camera.total_zoom())?;
+        Some(Aabb::from_half_extents(
+            bounds.center(),
+            p2d::math::Vector2::splat(radius),
+        ))
     }
 
     fn draw_on_doc(
@@ -177,52 +191,24 @@ impl DrawableOnDoc for Eraser {
         cx: &mut piet_cairo::CairoRenderContext,
         engine_view: &EngineView,
     ) -> anyhow::Result<()> {
+        let EraserState::Down(current_element) = &self.state else {
+            return Ok(());
+        };
+        let bounds = engine_view
+            .config
+            .pens_config
+            .eraser_config
+            .eraser_bounds(*current_element);
+        let Some(radius) = clamped_eraser_radius(bounds, engine_view.camera.total_zoom()) else {
+            return Ok(());
+        };
+
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
-        const OUTLINE_COLOR: piet::Color = color::GNOME_REDS[2].with_a8(240);
-        const FILL_COLOR: piet::Color = color::GNOME_REDS[0].with_a8(160);
-        const PROXIMITY_FILL_COLOR: piet::Color = color::GNOME_REDS[0].with_a8(51);
-        let outline_width = 2.0 / engine_view.camera.total_zoom();
-
-        match &self.state {
-            EraserState::Up => {}
-            EraserState::Proximity(current_element) => {
-                let bounds = engine_view
-                    .config
-                    .pens_config
-                    .eraser_config
-                    .eraser_bounds(*current_element);
-                let center = bounds.center();
-                let radius = bounds.half_extents().x.min(bounds.half_extents().y);
-
-                let fill_circle = kurbo::Circle::new((center.x, center.y), radius);
-                let outline_circle = kurbo::Circle::new(
-                    (center.x, center.y),
-                    (radius - outline_width * 0.5).max(0.5),
-                );
-
-                cx.fill(fill_circle, &PROXIMITY_FILL_COLOR);
-                cx.stroke(outline_circle, &OUTLINE_COLOR, outline_width);
-            }
-            EraserState::Down(current_element) => {
-                let bounds = engine_view
-                    .config
-                    .pens_config
-                    .eraser_config
-                    .eraser_bounds(*current_element);
-                let center = bounds.center();
-                let radius = bounds.half_extents().x.min(bounds.half_extents().y);
-
-                let fill_circle = kurbo::Circle::new((center.x, center.y), radius);
-                let outline_circle = kurbo::Circle::new(
-                    (center.x, center.y),
-                    (radius - outline_width * 0.5).max(0.5),
-                );
-
-                cx.fill(fill_circle, &FILL_COLOR);
-                cx.stroke(outline_circle, &OUTLINE_COLOR, outline_width);
-            }
-        }
+        const ACTIVE_FILL_COLOR: piet::Color = color::GNOME_REDS[0].with_a8(64);
+        let center = bounds.center();
+        let fill_circle = kurbo::Circle::new((center.x, center.y), radius);
+        cx.fill(fill_circle, &ACTIVE_FILL_COLOR);
 
         cx.restore().map_err(|e| anyhow::anyhow!("{e:?}"))?;
         Ok(())

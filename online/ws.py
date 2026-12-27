@@ -7,6 +7,7 @@ import math
 import struct
 import time
 import zlib
+from collections import deque
 from dataclasses import dataclass, field
 from uuid import UUID
 
@@ -19,6 +20,9 @@ MAX_ACTIVE_STROKES_PER_PEER = 32
 MAX_CHECKPOINT_POINTS = 128
 LIVE_SEND_TIMEOUT_SECS = 5.0
 DURABLE_SEND_TIMEOUT_SECS = 30.0
+DURABLE_QUEUE_MAX = 128
+DURABLE_QUEUE_MAX_BYTES = 32 * 1024 * 1024
+LIVE_QUEUE_MAX = 256
 
 OP_CURSOR = 0x01
 OP_HIDE = 0x02
@@ -87,7 +91,18 @@ class WsPeer:
     cursor: tuple[int, float, float, float] | None = None
     active_strokes: dict[str, ActiveStroke] = field(default_factory=dict)
     activity: tuple[int, tuple[float, float, float, float] | None] | None = None
-    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _durable_queue: deque = field(default_factory=deque)
+    _durable_queued_bytes: int = 0
+    _live_queue: deque = field(default_factory=deque)
+    _send_event: asyncio.Event = field(default_factory=asyncio.Event)
+    _drain_event: asyncio.Event = field(default_factory=asyncio.Event)
+    _sending_durable: bool = False
+    _writer_task: asyncio.Task | None = None
+    _on_fatal: object = None
+    _closed_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        self._drain_event.set()
 
     def badge(self) -> dict:
         return {
@@ -98,17 +113,131 @@ class WsPeer:
             "tool": self.tool,
         }
 
+    def start_writer(self, on_fatal=None) -> None:
+        if on_fatal is not None:
+            self._on_fatal = on_fatal
+        if self._writer_task is None and not self.ws.closed and self._closed_reason is None:
+            self._writer_task = asyncio.create_task(self._writer_loop())
+
+    def _trigger_fatal(self, reason: str) -> None:
+        if self._closed_reason is not None:
+            return
+        self._closed_reason = reason
+        self._durable_queue.clear()
+        self._durable_queued_bytes = 0
+        self._live_queue.clear()
+        self._drain_event.set()
+        cb = self._on_fatal
+        if callable(cb):
+            cb(self, reason)
+
+    def enqueue_frame(
+        self,
+        is_binary: bool,
+        data: bytes | str,
+        *,
+        timeout: float = DURABLE_SEND_TIMEOUT_SECS,
+        live: bool = False,
+    ) -> bool:
+        if self.ws.closed or self._closed_reason is not None:
+            return False
+        self.start_writer()
+        if live:
+            if len(self._live_queue) >= LIVE_QUEUE_MAX:
+                self._live_queue.popleft()
+            self._live_queue.append((is_binary, data, timeout))
+            self._send_event.set()
+            return True
+        size = len(data)
+        if (
+            len(self._durable_queue) >= DURABLE_QUEUE_MAX
+            or self._durable_queued_bytes + size > DURABLE_QUEUE_MAX_BYTES
+        ):
+            self._trigger_fatal("Send queue overflow")
+            return False
+        self._durable_queue.append((is_binary, data, timeout, size))
+        self._durable_queued_bytes += size
+        self._drain_event.clear()
+        self._send_event.set()
+        return True
+
+    async def enqueue_encoded_json(
+        self,
+        raw: bytes,
+        gzip_min_bytes: int,
+        *,
+        offload: bool = True,
+        timeout: float = DURABLE_SEND_TIMEOUT_SECS,
+    ) -> bool:
+        is_binary, encoded = await _prepare_raw_json_frame(raw, gzip_min_bytes, offload=offload)
+        return self.enqueue_frame(is_binary, encoded, timeout=timeout, live=False)
+
+    async def _writer_loop(self) -> None:
+        try:
+            while not self.ws.closed and self._closed_reason is None:
+                if self._durable_queue:
+                    is_binary, data, timeout, size = self._durable_queue.popleft()
+                    self._durable_queued_bytes -= size
+                    self._sending_durable = True
+                elif self._live_queue:
+                    is_binary, data, timeout = self._live_queue.popleft()
+                    self._sending_durable = False
+                else:
+                    self._sending_durable = False
+                    self._send_event.clear()
+                    if self._durable_queue or self._live_queue:
+                        continue
+                    self._drain_event.set()
+                    await self._send_event.wait()
+                    continue
+                ok = await self._send_unlocked(is_binary, data, timeout=timeout)
+                self._sending_durable = False
+                if not self._durable_queue:
+                    self._drain_event.set()
+                if not ok:
+                    self._trigger_fatal("Send failed or timed out")
+                    return
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._sending_durable = False
+            self._drain_event.set()
+
+    async def flush_durable(self, timeout: float = 1.0) -> None:
+        if self._writer_task is None or self._writer_task.done():
+            return
+        if not self._durable_queue and not self._sending_durable:
+            return
+        try:
+            await asyncio.wait_for(self._drain_event.wait(), timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            pass
+
+    async def stop_writer(self, *, drain: bool = False, timeout: float = 1.0) -> None:
+        if drain and self._closed_reason is None and not self.ws.closed:
+            await self.flush_durable(timeout=timeout)
+        task = self._writer_task
+        self._writer_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._durable_queue.clear()
+        self._durable_queued_bytes = 0
+        self._live_queue.clear()
+        self._drain_event.set()
+
     async def send_frame(
         self,
         is_binary: bool,
         data: bytes | str,
         *,
         timeout: float = DURABLE_SEND_TIMEOUT_SECS,
+        live: bool = False,
     ) -> bool:
-        if self.ws.closed:
-            return False
-        async with self.send_lock:
-            return await self._send_unlocked(is_binary, data, timeout=timeout)
+        return self.enqueue_frame(is_binary, data, timeout=timeout, live=live)
 
     async def _send_unlocked(
         self,
@@ -131,6 +260,7 @@ class WsPeer:
         code: int = WSCloseCode.GOING_AWAY,
         message: bytes = b"",
     ) -> None:
+        await self.stop_writer(drain=False)
         if self.ws.closed:
             return
         try:
@@ -139,15 +269,33 @@ class WsPeer:
             pass
 
 
+def _encode_raw_json_frame_sync(
+    raw: bytes,
+    gzip_min_bytes: int,
+) -> tuple[bool, bytes | str]:
+    if len(raw) >= gzip_min_bytes:
+        return True, bytes([OP_DURABLE_S2C_GZIP]) + gzip.compress(raw, compresslevel=5)
+    return False, raw.decode("utf-8")
+
+
+async def _prepare_raw_json_frame(
+    raw: bytes,
+    gzip_min_bytes: int,
+    *,
+    offload: bool = True,
+) -> tuple[bool, bytes | str]:
+    if offload and len(raw) >= gzip_min_bytes:
+        return await asyncio.to_thread(_encode_raw_json_frame_sync, raw, gzip_min_bytes)
+    return _encode_raw_json_frame_sync(raw, gzip_min_bytes)
+
+
 def _encode_json_frame_sync(
     payload: dict,
     dump_fn,
     gzip_min_bytes: int,
 ) -> tuple[bool, bytes | str]:
     raw = dump_fn(payload)
-    if len(raw) >= gzip_min_bytes:
-        return True, bytes([OP_DURABLE_S2C_GZIP]) + gzip.compress(raw, compresslevel=5)
-    return False, raw.decode("utf-8")
+    return _encode_raw_json_frame_sync(raw, gzip_min_bytes)
 
 
 async def _prepare_json_frame(
@@ -298,15 +446,18 @@ def _parse_and_apply_live_frame(peer: WsPeer, data: bytes) -> bytes | None:
         if stroke is not None:
             lx = stroke.last_x
             ly = stroke.last_y
-            pts = stroke.points
+            new_pts: list[tuple[float, float, int]] = []
             for dx10, dy10, p in _DELTA_POINT_STRUCT.iter_unpack(payload[points_offset:]):
                 lx += dx10 / 10.0
                 ly += dy10 / 10.0
-                pts.append((lx, ly, p))
+                if not _valid_coord(lx) or not _valid_coord(ly):
+                    return None
+                new_pts.append((lx, ly, p))
+            stroke.points.extend(new_pts)
             stroke.last_x = lx
             stroke.last_y = ly
-            if len(pts) > MAX_CHECKPOINT_POINTS:
-                stroke.points = _decimate_points(pts)
+            if len(stroke.points) > MAX_CHECKPOINT_POINTS:
+                stroke.points = _decimate_points(stroke.points)
         return _BROADCAST_PREFIX_STRUCT.pack(OP_INK_POINTS, peer.peer_id) + data[1:]
 
     if opcode == OP_INK_ABS_POINTS:
@@ -399,6 +550,7 @@ class WsRoom:
     peers_by_client: dict[str, WsPeer] = field(default_factory=dict)
     next_peer_id: int = 1
     _tasks: set[asyncio.Task] = field(default_factory=set)
+    durable_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def spawn(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
@@ -477,55 +629,65 @@ class WsRoom:
             peer.active_strokes.pop(key, None)
 
     async def broadcast_binary(self, exclude_peer_id: int, frame: bytes) -> None:
-        targets = [
-            p for p in self.peers_by_id.values()
-            if p.peer_id != exclude_peer_id and not p.ws.closed
-        ]
-        if not targets:
-            return
-        await asyncio.gather(
-            *(p.send_frame(True, frame, timeout=LIVE_SEND_TIMEOUT_SECS) for p in targets),
-            return_exceptions=True,
-        )
+        for p in list(self.peers_by_id.values()):
+            if p.peer_id != exclude_peer_id and not p.ws.closed:
+                p.enqueue_frame(True, frame, timeout=LIVE_SEND_TIMEOUT_SECS, live=True)
 
     async def broadcast_peers(self, dump_fn, *, exclude_peer_id: int | None = None) -> None:
         targets = [
-            p for p in self.peers_by_id.values()
+            p for p in list(self.peers_by_id.values())
             if (exclude_peer_id is None or p.peer_id != exclude_peer_id) and not p.ws.closed
         ]
         if not targets:
             return
         text = dump_fn({"type": "peers", "peers": self.roster()}).decode("utf-8")
-        await asyncio.gather(
-            *(p.send_frame(False, text, timeout=LIVE_SEND_TIMEOUT_SECS) for p in targets),
-            return_exceptions=True,
+        for p in targets:
+            p.enqueue_frame(False, text, timeout=LIVE_SEND_TIMEOUT_SECS, live=False)
+
+    async def _broadcast_durable_locked(
+        self,
+        *,
+        exclude_client: str,
+        revision: int,
+        event_raw: bytes,
+        gzip_min_bytes: int,
+    ) -> None:
+        targets = [
+            p for p in list(self.peers_by_id.values())
+            if p.client != exclude_client and not p.ws.closed
+        ]
+        if not targets:
+            return
+        frame_raw = (
+            b'{"type":"durable","revision":'
+            + str(revision).encode()
+            + b',"events":['
+            + event_raw
+            + b"]}"
         )
+        is_binary, encoded = await _prepare_raw_json_frame(frame_raw, gzip_min_bytes)
+        # Re-filter closed/replaced peers after thread offload.
+        for p in targets:
+            if not p.ws.closed and self.peers_by_id.get(p.peer_id) is p:
+                p.enqueue_frame(is_binary, encoded, timeout=DURABLE_SEND_TIMEOUT_SECS, live=False)
 
     async def broadcast_durable(
         self,
         *,
         exclude_client: str,
         revision: int,
-        event: dict,
+        event: dict | bytes,
         dump_fn,
         gzip_min_bytes: int,
     ) -> None:
-        targets = [
-            p for p in self.peers_by_id.values()
-            if p.client != exclude_client and not p.ws.closed
-        ]
-        if not targets:
-            return
-        payload = {"type": "durable", "revision": revision, "events": [event]}
-        is_binary, encoded = await _prepare_json_frame(payload, dump_fn, gzip_min_bytes)
-        # Re-filter closed peers after thread offload.
-        targets = [p for p in targets if not p.ws.closed]
-        if not targets:
-            return
-        await asyncio.gather(
-            *(p.send_frame(is_binary, encoded, timeout=DURABLE_SEND_TIMEOUT_SECS) for p in targets),
-            return_exceptions=True,
-        )
+        async with self.durable_lock:
+            event_raw = event if isinstance(event, (bytes, bytearray)) else dump_fn(event)
+            await self._broadcast_durable_locked(
+                exclude_client=exclude_client,
+                revision=revision,
+                event_raw=bytes(event_raw),
+                gzip_min_bytes=gzip_min_bytes,
+            )
 
     async def close_all(
         self,
@@ -535,6 +697,8 @@ class WsRoom:
         peers = list(self.peers_by_id.values())
         self.peers_by_id.clear()
         self.peers_by_client.clear()
+        for p in peers:
+            await p.stop_writer(drain=False)
         for task in list(self._tasks):
             task.cancel()
         if peers:
@@ -567,7 +731,7 @@ def make_ws_handler(server_mod):
             {"type": "error", "seq": seq, "status": status, "message": message}
         ).decode("utf-8")
         if isinstance(ws_or_peer, WsPeer):
-            await ws_or_peer.send_frame(False, text, timeout=LIVE_SEND_TIMEOUT_SECS)
+            ws_or_peer.enqueue_frame(False, text, timeout=LIVE_SEND_TIMEOUT_SECS, live=False)
         else:
             if not ws_or_peer.closed:
                 try:
@@ -584,10 +748,13 @@ def make_ws_handler(server_mod):
         raw: bytes,
     ) -> bool:
         """Handle decoded JSON message. Returns False if the connection should close."""
+        if room.ws.peers_by_id.get(peer.peer_id) is not peer:
+            return False
+
         msg_type = data.get("type")
         if msg_type == "ping":
             pong = server_mod.dump_compact({"type": "pong"}).decode("utf-8")
-            await peer.send_frame(False, pong, timeout=LIVE_SEND_TIMEOUT_SECS)
+            peer.enqueue_frame(False, pong, timeout=LIVE_SEND_TIMEOUT_SECS, live=False)
             return True
 
         if msg_type != "commit":
@@ -606,7 +773,7 @@ def make_ws_handler(server_mod):
             raw_hash = server_mod._sha256_digest(raw)
 
         try:
-            revision, pending, _committed = await server_mod.apply_durable_commit(
+            revision, pending, committed_event = await server_mod.apply_durable_commit(
                 rooms=rooms,
                 room_token=room_token,
                 room=room,
@@ -617,6 +784,7 @@ def make_ws_handler(server_mod):
                 deletes=deletes,
                 raw_hash=raw_hash,
                 raw_len=len(raw),
+                ack_peer=peer,
             )
         except web.HTTPException as err:
             await _send_error(
@@ -627,20 +795,23 @@ def make_ws_handler(server_mod):
             )
             return err.status != 404
 
-        ack_payload = {
-            "type": "ack",
-            "seq": seq_raw,
-            "revision": revision,
-            "events": pending,
-        }
-        offload = bool(pending) or len(raw) >= server_mod.GZIP_MIN_BYTES
-        is_binary, encoded = await _prepare_json_frame(
-            ack_payload,
-            server_mod.dump_compact,
-            server_mod.GZIP_MIN_BYTES,
-            offload=offload,
-        )
-        await peer.send_frame(is_binary, encoded, timeout=DURABLE_SEND_TIMEOUT_SECS)
+        # When committed_event is not None, apply_durable_commit already enqueued Ack(rev)
+        # while holding room.ws.durable_lock. For no-op / idempotent retry, enqueue here.
+        if committed_event is None and room.ws.peers_by_id.get(peer.peer_id) is peer:
+            ack_raw = (
+                b'{"type":"ack","seq":'
+                + str(seq_raw).encode()
+                + b',"revision":'
+                + str(revision).encode()
+                + b',"events":['
+                + b",".join(pending)
+                + b"]}"
+            )
+            await peer.enqueue_encoded_json(
+                ack_raw,
+                server_mod.GZIP_MIN_BYTES,
+                offload=bool(pending) or len(raw) >= server_mod.GZIP_MIN_BYTES,
+            )
         return True
 
     async def ws_handler(request: web.Request) -> web.StreamResponse:
@@ -705,73 +876,77 @@ def make_ws_handler(server_mod):
             await ws.close(code=WSCloseCode.GOING_AWAY, message=b"Room not found")
             return ws
 
-        # 2. Enforce MAX_PEERS across active WS peers and non-stale HTTP clients.
+        # 2. Enforce MAX_PEERS across active WS peers, waiters, and recently active HTTP clients.
         now = time.monotonic()
-        active_peers = room.clients.keys() | room.active_waiters | room.ws.client_ids()
-        if client not in active_peers and len(active_peers) >= server_mod.MAX_PEERS:
-            server_mod.prune_stale_clients(room, now)
-            active_peers = room.clients.keys() | room.active_waiters | room.ws.client_ids()
-            if len(active_peers) >= server_mod.MAX_PEERS:
-                await _send_error(
-                    ws,
-                    seq=None,
-                    status=503,
-                    message="Participant limit reached",
-                )
-                await ws.close(code=WSCloseCode.TRY_AGAIN_LATER, message=b"Participant limit reached")
-                return ws
+        if not server_mod.admit_peer(room, client, now):
+            await _send_error(
+                ws,
+                seq=None,
+                status=503,
+                message="Participant limit reached",
+            )
+            await ws.close(code=WSCloseCode.TRY_AGAIN_LATER, message=b"Participant limit reached")
+            return ws
 
         room.touched = now
         room.updated_at = time.time()
 
         # 3. Register peer and snapshot initial durable catchup + active peers' replay frames.
         peer, replaced = room.ws.add_peer(client, ws, nickname=nickname, custom_color=custom_color)
+
+        def _on_peer_fatal(failed_peer: WsPeer, _reason: str) -> None:
+            removed_fatal = room.ws.remove_peer(failed_peer)
+            if removed_fatal and rooms.get(room_token) is room:
+                room.ws.spawn(room.ws.broadcast_peers(server_mod.dump_compact))
+            room.ws.spawn(failed_peer.close(code=WSCloseCode.GOING_AWAY, message=b"Slow consumer"))
+
+        peer.start_writer(on_fatal=_on_peer_fatal)
         if replaced is not None:
             room.ws.spawn(
                 replaced.close(code=WSCloseCode.OK, message=b"Replaced")
             )
 
         try:
-            async with peer.send_lock:
+            async with room.ws.durable_lock:
                 if (
                     since > room.revision
-                    or (room.events and since < room.events[0]["revision"] - 1)
+                    or (room.events and since < room.events[0][0] - 1)
                     or (not room.events and since < room.revision)
                 ):
                     resync = True
-                    events = []
+                    events_raw: list[bytes] = []
                 else:
                     resync = False
-                    events = [e for e in room.events if e["revision"] > since]
+                    events_raw = [entry[2] for entry in room.events if entry[0] > since]
 
-                welcome_payload = {
-                    "type": "welcome",
-                    "peer_id": peer.peer_id,
-                    "revision": room.revision,
-                    "resync": resync,
-                    "peers": room.ws.roster(),
-                    "events": events,
-                }
+                welcome_raw = (
+                    b'{"type":"welcome","peer_id":'
+                    + str(peer.peer_id).encode()
+                    + b',"revision":'
+                    + str(room.revision).encode()
+                    + b',"resync":'
+                    + (b"true" if resync else b"false")
+                    + b',"peers":'
+                    + server_mod.dump_compact(room.ws.roster())
+                    + b',"events":['
+                    + b",".join(events_raw)
+                    + b"]}"
+                )
                 replay_frames: list[bytes] = []
                 for other in room.ws.peers_by_id.values():
                     if other.peer_id != peer.peer_id:
                         replay_frames.extend(_snapshot_peer_replay_frames(other))
 
-                is_binary, encoded_welcome = await _prepare_json_frame(
-                    welcome_payload,
-                    server_mod.dump_compact,
+                ok = await peer.enqueue_encoded_json(
+                    welcome_raw,
                     server_mod.GZIP_MIN_BYTES,
-                    offload=bool(events),
-                )
-                ok = await peer._send_unlocked(
-                    is_binary,
-                    encoded_welcome,
+                    offload=bool(events_raw),
                     timeout=DURABLE_SEND_TIMEOUT_SECS,
                 )
                 if not ok:
                     return ws
                 for frame in replay_frames:
-                    if not await peer._send_unlocked(True, frame, timeout=LIVE_SEND_TIMEOUT_SECS):
+                    if not peer.enqueue_frame(True, frame, timeout=LIVE_SEND_TIMEOUT_SECS, live=True):
                         return ws
 
             # Broadcast updated roster to all OTHER connected WS peers.
@@ -779,6 +954,8 @@ def make_ws_handler(server_mod):
 
             # 4. Main receive loop.
             async for msg in ws:
+                if room.ws.peers_by_id.get(peer.peer_id) is not peer:
+                    break
                 if rooms.get(room_token) is not room:
                     await _send_error(peer, seq=None, status=404, message="Room not found or expired")
                     break
@@ -795,9 +972,10 @@ def make_ws_handler(server_mod):
                             await _send_error(peer, seq=None, status=413, message="Payload too large")
                             continue
                         try:
-                            data, raw = await asyncio.to_thread(
-                                server_mod._decode_json_body, gz_payload, True, max_bytes
-                            )
+                            async with request.app[server_mod.BODY_SEMAPHORE]:
+                                data, raw = await asyncio.to_thread(
+                                    server_mod._decode_json_body, gz_payload, True, max_bytes
+                                )
                         except server_mod._PayloadTooLargeError:
                             await _send_error(peer, seq=None, status=413, message="Payload too large")
                             continue
@@ -814,9 +992,9 @@ def make_ws_handler(server_mod):
                         if not keep_open:
                             break
                     elif OP_CURSOR <= opcode <= OP_ACTIVITY:
-                        room.touched = time.monotonic()
                         out_frame = _parse_and_apply_live_frame(peer, raw_bytes)
                         if out_frame is not None:
+                            room.touched = time.monotonic()
                             await room.ws.broadcast_binary(peer.peer_id, out_frame)
                     # Unknown binary opcodes are dropped safely.
 
@@ -828,12 +1006,13 @@ def make_ws_handler(server_mod):
                         continue
                     try:
                         if len(raw_bytes) >= server_mod.GZIP_MIN_BYTES:
-                            data, raw_bytes = await asyncio.to_thread(
-                                server_mod._decode_json_body,
-                                raw_bytes,
-                                False,
-                                server_mod.REQUEST_MAX_BYTES,
-                            )
+                            async with request.app[server_mod.BODY_SEMAPHORE]:
+                                data, raw_bytes = await asyncio.to_thread(
+                                    server_mod._decode_json_body,
+                                    raw_bytes,
+                                    False,
+                                    server_mod.REQUEST_MAX_BYTES,
+                                )
                         else:
                             data = server_mod.load_json_strict(raw_text)
                     except (ValueError, UnicodeError, RecursionError):
@@ -852,6 +1031,9 @@ def make_ws_handler(server_mod):
             removed = room.ws.remove_peer(peer)
             if removed and rooms.get(room_token) is room:
                 room.ws.spawn(room.ws.broadcast_peers(server_mod.dump_compact))
+            if peer._closed_reason is None and not ws.closed:
+                await peer.flush_durable(timeout=1.0)
+            await peer.stop_writer(drain=False)
             if not ws.closed:
                 try:
                     await peer.close(code=WSCloseCode.OK)

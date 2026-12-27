@@ -6,7 +6,10 @@ use p2d::{
     math::Vector2,
 };
 use rnote_compose::{Color, shapes::Shapeable};
-use rnote_engine::{Camera, Document, engine::StrokeContent, ext::GdkRGBAExt, strokes::Stroke};
+use rnote_engine::{
+    Camera, Document, engine::StrokeContent, ext::GdkRGBAExt, store::chrono_comp::StrokeLayer,
+    strokes::Stroke,
+};
 use std::{
     cell::{Cell, RefCell},
     time::Duration,
@@ -28,6 +31,7 @@ const PADDING: f64 = 8.0;
 const VIEWPORT_MIN_SIZE: f64 = 6.0;
 const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 const CURSOR_REFRESH_MS: u64 = 100;
+const SAVE_PREFS_DEBOUNCE: Duration = Duration::from_millis(400);
 
 const GRIP_SIZE: f64 = 18.0;
 const EDGE_MARGIN_TOP: i32 = 68;
@@ -266,6 +270,7 @@ mod imp {
         pub(super) pointer_pos: Cell<Option<Vector2>>,
         pub(super) has_peer_cursors: Cell<bool>,
         pub(super) cursor_timer: RefCell<Option<glib::SourceId>>,
+        pub(super) save_prefs_source: RefCell<Option<glib::SourceId>>,
         pub(super) header_bar: gtk4::Box,
         pub(super) zoom_label_btn: gtk4::Button,
         pub(super) collapse_btn: gtk4::Button,
@@ -290,6 +295,7 @@ mod imp {
                 pointer_pos: Cell::new(None),
                 has_peer_cursors: Cell::new(false),
                 cursor_timer: RefCell::new(None),
+                save_prefs_source: RefCell::new(None),
                 header_bar: gtk4::Box::new(gtk4::Orientation::Horizontal, 2),
                 zoom_label_btn: gtk4::Button::with_label("100%"),
                 collapse_btn: gtk4::Button::from_icon_name("go-previous-symbolic"),
@@ -564,16 +570,20 @@ mod imp {
 
         fn dispose(&self) {
             self.obj().stop_cursor_timer();
+            self.obj().cancel_scheduled_save_prefs();
             self.header_bar.unparent();
         }
     }
 
     impl WidgetImpl for RnMinimap {
         fn measure(&self, orientation: gtk4::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
-            let width = clamp_width(self.width.get());
             let (h_min_w, h_nat_w, _, _) =
                 self.header_bar.measure(gtk4::Orientation::Horizontal, -1);
-            let card_w = width.max(h_min_w).max(h_nat_w);
+            let card_w = if self.collapsed.get() {
+                h_nat_w.max(h_min_w).clamp(1, MAX_WIDTH)
+            } else {
+                clamp_width(self.width.get()).max(h_min_w).max(h_nat_w)
+            };
             if orientation == gtk4::Orientation::Horizontal {
                 (card_w, card_w, -1, -1)
             } else {
@@ -798,6 +808,7 @@ impl RnMinimap {
             self.sync_zoom_label(canvas.engine_ref().camera.total_zoom());
         }
         self.queue_draw();
+        self.start_cursor_timer();
         self.invalidate_content();
     }
 
@@ -887,6 +898,7 @@ impl RnMinimap {
             imp.collapse_btn.set_tooltip_text(Some("Свернуть карту"));
             self.schedule_preview();
         }
+        self.start_cursor_timer();
         self.queue_resize();
         self.queue_draw();
     }
@@ -908,7 +920,7 @@ impl RnMinimap {
             self.queue_draw();
         }
         if persist {
-            localsettings::save_minimap_prefs(self.imp().corner.get().as_pref(), clamped);
+            self.schedule_save_prefs();
         }
     }
 
@@ -919,6 +931,7 @@ impl RnMinimap {
             self.queue_draw();
         }
         if persist {
+            self.cancel_scheduled_save_prefs();
             localsettings::save_minimap_prefs(corner.as_pref(), self.imp().width.get());
         }
     }
@@ -950,8 +963,18 @@ impl RnMinimap {
         self.set_cursor_from_name(Some(cursor));
     }
 
+    fn should_run_cursor_timer(&self) -> bool {
+        self.is_mapped()
+            && !self.imp().collapsed.get()
+            && self.imp().canvas.upgrade().is_some_and(|c| c.is_online())
+    }
+
     fn start_cursor_timer(&self) {
-        if self.imp().cursor_timer.borrow().is_some() || !self.is_mapped() {
+        if !self.should_run_cursor_timer() {
+            self.stop_cursor_timer();
+            return;
+        }
+        if self.imp().cursor_timer.borrow().is_some() {
             return;
         }
         let weak_map = self.downgrade();
@@ -961,7 +984,7 @@ impl RnMinimap {
                 let Some(map) = weak_map.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
-                if !map.is_mapped() {
+                if !map.should_run_cursor_timer() {
                     map.imp().cursor_timer.borrow_mut().take();
                     return glib::ControlFlow::Break;
                 }
@@ -984,6 +1007,28 @@ impl RnMinimap {
         if let Some(id) = self.imp().cursor_timer.borrow_mut().take() {
             id.remove();
         }
+    }
+
+    fn cancel_scheduled_save_prefs(&self) {
+        if let Some(id) = self.imp().save_prefs_source.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn schedule_save_prefs(&self) {
+        self.cancel_scheduled_save_prefs();
+        let weak_map = self.downgrade();
+        let id = glib::source::timeout_add_local_once(SAVE_PREFS_DEBOUNCE, move || {
+            let Some(map) = weak_map.upgrade() else {
+                return;
+            };
+            map.imp().save_prefs_source.borrow_mut().take();
+            localsettings::save_minimap_prefs(
+                map.imp().corner.get().as_pref(),
+                map.imp().width.get(),
+            );
+        });
+        self.imp().save_prefs_source.replace(Some(id));
     }
 
     fn schedule_preview(&self) {
@@ -1194,6 +1239,7 @@ impl RnMinimap {
                 self.queue_draw();
             }
             DragMode::Resize { .. } => {
+                self.cancel_scheduled_save_prefs();
                 localsettings::save_minimap_prefs(
                     self.imp().corner.get().as_pref(),
                     self.imp().width.get(),
@@ -1521,7 +1567,7 @@ fn render_preview(content: StrokeContent) -> Option<(Aabb, Aabb, Vec<u8>)> {
                 let Some(color) = stroke.style.stroke_color() else {
                     continue;
                 };
-                let is_highlighter = color.a < 0.99;
+                let is_highlighter = layered.layer == StrokeLayer::Highlighter || color.a < 0.99;
                 let max_r = if is_highlighter { 2.4 } else { 1.15 };
                 let min_r = if is_highlighter { 0.8 } else { 0.42 };
                 let radius = (stroke.style.stroke_width() * 0.5 * transform.scale).clamp(min_r, max_r);

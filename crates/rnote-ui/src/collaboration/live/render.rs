@@ -251,46 +251,48 @@ fn draw_offscreen_indicator(
     }
 
     snapshot.save();
-    let cx = snapshot.append_cairo(&gtk4::graphene::Rect::from_p2d_aabb(clipped));
-    cx.set_line_cap(cairo::LineCap::Round);
-    cx.set_line_join(cairo::LineJoin::Round);
+    let res = (|| -> Result<(), cairo::Error> {
+        let cx = snapshot.append_cairo(&gtk4::graphene::Rect::from_p2d_aabb(clipped));
+        cx.set_line_cap(cairo::LineCap::Round);
+        cx.set_line_join(cairo::LineJoin::Round);
 
-    // Directional chevron arrow at the viewport edge.
-    cx.save()?;
-    cx.translate(indicator.x, indicator.y);
-    cx.rotate(indicator.angle);
-    cx.move_to(tip_offset, 0.0);
-    cx.line_to(-2.0, -7.5);
-    cx.line_to(1.5, 0.0);
-    cx.line_to(-2.0, 7.5);
-    cx.close_path();
-    set_rgba(&cx, rgba, 0.95 * alpha);
-    cx.fill_preserve()?;
-    cx.set_source_rgba(1.0, 1.0, 1.0, 0.95 * alpha);
-    cx.set_line_width(1.2);
-    cx.stroke()?;
-    cx.restore()?;
+        // Directional chevron arrow at the viewport edge.
+        cx.save()?;
+        cx.translate(indicator.x, indicator.y);
+        cx.rotate(indicator.angle);
+        cx.move_to(tip_offset, 0.0);
+        cx.line_to(-2.0, -7.5);
+        cx.line_to(1.5, 0.0);
+        cx.line_to(-2.0, 7.5);
+        cx.close_path();
+        set_rgba(&cx, rgba, 0.95 * alpha);
+        cx.fill_preserve()?;
+        cx.set_source_rgba(1.0, 1.0, 1.0, 0.95 * alpha);
+        cx.set_line_width(1.2);
+        cx.stroke()?;
+        cx.restore()?;
 
-    // Compact rounded pill with peer name kept safely inside the viewport.
-    cx.set_font_size(11.5);
-    let text_ext = cx.text_extents(&label)?;
-    let pill_w = text_ext.x_advance() + 14.0;
-    let pill_h = 20.0;
-    let pill_x = (center_x - pill_w * 0.5).clamp(6.0, (view_w - pill_w - 6.0).max(6.0));
-    let pill_y = (center_y - pill_h * 0.5).clamp(6.0, (view_h - pill_h - 6.0).max(6.0));
-    rounded_rect(&cx, pill_x, pill_y, pill_w, pill_h, 10.0);
-    set_rgba(&cx, rgba, 0.92 * alpha);
-    cx.fill_preserve()?;
-    cx.set_source_rgba(1.0, 1.0, 1.0, 0.9 * alpha);
-    cx.set_line_width(1.2);
-    cx.stroke()?;
+        // Compact rounded pill with peer name kept safely inside the viewport.
+        cx.set_font_size(11.5);
+        let text_ext = cx.text_extents(&label)?;
+        let pill_w = text_ext.x_advance() + 14.0;
+        let pill_h = 20.0;
+        let pill_x = (center_x - pill_w * 0.5).clamp(6.0, (view_w - pill_w - 6.0).max(6.0));
+        let pill_y = (center_y - pill_h * 0.5).clamp(6.0, (view_h - pill_h - 6.0).max(6.0));
+        rounded_rect(&cx, pill_x, pill_y, pill_w, pill_h, 10.0);
+        set_rgba(&cx, rgba, 0.92 * alpha);
+        cx.fill_preserve()?;
+        cx.set_source_rgba(1.0, 1.0, 1.0, 0.9 * alpha);
+        cx.set_line_width(1.2);
+        cx.stroke()?;
 
-    cx.move_to(pill_x + 7.0, pill_y + 14.0);
-    cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
-    cx.show_text(&label)?;
-
+        cx.move_to(pill_x + 7.0, pill_y + 14.0);
+        cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
+        cx.show_text(&label)?;
+        Ok(())
+    })();
     snapshot.restore();
-    Ok(())
+    res
 }
 
 fn draw_preview(cx: &cairo::Context, preview: &Preview) -> Result<(), cairo::Error> {
@@ -533,6 +535,9 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
                 } else {
                     16.0
                 };
+                let label_chars = peer.name.chars().count()
+                    + tool_hint(cursor.tool()).map_or(0, |hint| hint.chars().count() + 3);
+                let badge_right_pad = ((label_chars as f64) * 8.5 + 48.0).max(260.0);
                 let rect = doc_rect_to_surface(
                     Vector2::new(x, y),
                     Vector2::new(x, y),
@@ -540,7 +545,7 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
                     zoom,
                     ring_pad,
                     ring_pad,
-                    ring_pad.max(260.0),
+                    ring_pad.max(badge_right_pad),
                     ring_pad.max(44.0),
                 );
                 if let Some(clipped) = rect.intersection(&surface_bounds) {
@@ -568,154 +573,158 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
             // Match `DrawableOnDoc::draw_on_doc_to_gtk_snapshot`: append in surface coords and apply
             // the camera transform directly on the Cairo context (`translate(-offset)` then `scale(zoom)`).
             snapshot.save();
-            let cx = snapshot.append_cairo(&gtk4::graphene::Rect::from_p2d_aabb(bounds_on_surface));
-            cx.translate(-offset.x, -offset.y);
-            cx.scale(zoom, zoom);
-            cx.set_line_cap(cairo::LineCap::Round);
-            cx.set_line_join(cairo::LineJoin::Round);
+            let res = (|| -> Result<(), cairo::Error> {
+                let cx = snapshot.append_cairo(&gtk4::graphene::Rect::from_p2d_aabb(bounds_on_surface));
+                cx.translate(-offset.x, -offset.y);
+                cx.scale(zoom, zoom);
+                cx.set_line_cap(cairo::LineCap::Round);
+                cx.set_line_join(cairo::LineJoin::Round);
 
-            for peer in &live.peers {
-                let Some(overlay) = live.overlays.get(&peer.client) else {
-                    continue;
-                };
-                for (id, preview) in &overlay.previews {
-                    if durable.contains_durable_id(id) || preview.points.is_empty() {
+                for peer in &live.peers {
+                    let Some(overlay) = live.overlays.get(&peer.client) else {
                         continue;
-                    }
-                    let pad = (preview.width * zoom).max(4.0) + 4.0;
-                    let rect = doc_rect_to_surface(
-                        Vector2::new(preview.bounds[0], preview.bounds[1]),
-                        Vector2::new(preview.bounds[2], preview.bounds[3]),
-                        offset,
-                        zoom,
-                        pad,
-                        pad,
-                        pad,
-                        pad,
-                    );
-                    if !rect.intersects(&bounds_on_surface) {
-                        continue;
-                    }
-                    draw_preview(&cx, preview)?;
-                }
-                if let Some((mode, [x0, y0, x1, y1], _)) = overlay.activity {
-                    set_rgba(&cx, peer.rgba, 0.85);
-                    cx.set_line_width(1.5 / zoom);
-                    cx.set_dash(&[5.0 / zoom, 3.0 / zoom], 0.0);
-                    cx.rectangle(x0, y0, x1 - x0, y1 - y0);
-                    cx.stroke()?;
-                    cx.set_dash(&[], 0.0);
-                    cx.set_font_size(12.0 / zoom);
-                    cx.move_to(x0, y0 - 3.0 / zoom);
-                    let activity = match mode {
-                        Mode::Text => "Текст",
-                        Mode::Select => "Выделение",
                     };
-                    cx.show_text(&format!("{} · {activity}", peer.name))?;
-                    cx.new_path();
-                }
-                if !overlay.laser.is_empty() {
-                    laser(&cx, &overlay.laser, peer.rgba, zoom, now)?;
-                }
-                if let Some(cursor) = overlay.cursor.as_ref()
-                    && let Some(([x, y], alpha)) = cursor.sample(now)
-                {
-                    let sx = x * zoom - offset.x;
-                    let sy = y * zoom - offset.y;
-                    if compute_edge_indicator(sx, sy, surface_size.x, surface_size.y, EDGE_MARGIN)
-                        .is_some()
-                    {
-                        continue;
-                    }
-                    let tool = cursor.tool();
-                    cx.save()?;
-                    cx.translate(x, y);
-                    cx.scale(1.0 / zoom, 1.0 / zoom);
-
-                    let width = cursor.width() as f64;
-                    if width > 0.0 {
-                        let radius = (width * zoom * 0.5).clamp(2.0, 200.0);
-                        match tool {
-                            Tool::Eraser => {
-                                cx.new_path();
-                                cx.arc(0.0, 0.0, radius, 0.0, std::f64::consts::TAU);
-                                set_rgba(&cx, peer.rgba, 0.10 * alpha);
-                                cx.fill_preserve()?;
-                                cx.set_dash(&[4.0, 3.0], 0.0);
-                                set_rgba(&cx, peer.rgba, 0.85 * alpha);
-                                cx.set_line_width(1.5);
-                                cx.stroke()?;
-                                cx.set_dash(&[], 0.0);
-                            }
-                            Tool::Highlighter => {
-                                cx.new_path();
-                                cx.arc(0.0, 0.0, radius, 0.0, std::f64::consts::TAU);
-                                set_rgba(&cx, peer.rgba, 0.22 * alpha);
-                                cx.fill_preserve()?;
-                                set_rgba(&cx, peer.rgba, 0.75 * alpha);
-                                cx.set_line_width(1.2);
-                                cx.stroke()?;
-                            }
-                            Tool::Brush | Tool::Shaper => {
-                                cx.new_path();
-                                cx.arc(0.0, 0.0, radius, 0.0, std::f64::consts::TAU);
-                                cx.set_source_rgba(1.0, 1.0, 1.0, 0.65 * alpha);
-                                cx.set_line_width(2.4);
-                                cx.stroke_preserve()?;
-                                set_rgba(&cx, peer.rgba, 0.85 * alpha);
-                                cx.set_line_width(1.2);
-                                cx.stroke()?;
-                            }
-                            Tool::Selector | Tool::Typewriter | Tool::Laser => {}
+                    for (id, preview) in &overlay.previews {
+                        if durable.contains_durable_id(id) || preview.points.is_empty() {
+                            continue;
                         }
-                    } else if tool == Tool::Eraser {
-                        cx.new_path();
-                        cx.arc(0.0, 0.0, 10.0, 0.0, std::f64::consts::TAU);
-                        set_rgba(&cx, peer.rgba, 0.14 * alpha);
-                        cx.fill_preserve()?;
-                        set_rgba(&cx, peer.rgba, 0.75 * alpha);
-                        cx.set_line_width(1.5);
-                        cx.stroke()?;
+                        let pad = (preview.width * zoom).max(4.0) + 4.0;
+                        let rect = doc_rect_to_surface(
+                            Vector2::new(preview.bounds[0], preview.bounds[1]),
+                            Vector2::new(preview.bounds[2], preview.bounds[3]),
+                            offset,
+                            zoom,
+                            pad,
+                            pad,
+                            pad,
+                            pad,
+                        );
+                        if !rect.intersects(&bounds_on_surface) {
+                            continue;
+                        }
+                        draw_preview(&cx, preview)?;
                     }
+                    if let Some((mode, [x0, y0, x1, y1], _)) = overlay.activity {
+                        set_rgba(&cx, peer.rgba, 0.85);
+                        cx.set_line_width(1.5 / zoom);
+                        cx.set_dash(&[5.0 / zoom, 3.0 / zoom], 0.0);
+                        cx.rectangle(x0, y0, x1 - x0, y1 - y0);
+                        cx.stroke()?;
+                        cx.set_dash(&[], 0.0);
+                        cx.set_font_size(12.0 / zoom);
+                        cx.move_to(x0, y0 - 3.0 / zoom);
+                        let activity = match mode {
+                            Mode::Text => "Текст",
+                            Mode::Select => "Выделение",
+                        };
+                        cx.show_text(&format!("{} · {activity}", peer.name))?;
+                        cx.new_path();
+                    }
+                    if !overlay.laser.is_empty() {
+                        laser(&cx, &overlay.laser, peer.rgba, zoom, now)?;
+                    }
+                    if let Some(cursor) = overlay.cursor.as_ref()
+                        && let Some(([x, y], alpha)) = cursor.sample(now)
+                    {
+                        let sx = x * zoom - offset.x;
+                        let sy = y * zoom - offset.y;
+                        if compute_edge_indicator(sx, sy, surface_size.x, surface_size.y, EDGE_MARGIN)
+                            .is_some()
+                        {
+                            continue;
+                        }
+                        let tool = cursor.tool();
+                        cx.save()?;
+                        cx.translate(x, y);
+                        cx.scale(1.0 / zoom, 1.0 / zoom);
 
-                    cx.move_to(0.0, 0.0);
-                    cx.line_to(5.0, 16.0);
-                    cx.line_to(9.0, 10.0);
-                    cx.line_to(15.0, 8.0);
-                    cx.close_path();
-                    set_rgba(&cx, peer.rgba, alpha);
-                    cx.fill_preserve()?;
-                    cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
-                    cx.set_line_width(1.0);
-                    cx.stroke()?;
+                        let width = cursor.width() as f64;
+                        if width > 0.0 {
+                            let radius = (width * zoom * 0.5).clamp(2.0, 200.0);
+                            match tool {
+                                Tool::Eraser => {
+                                    cx.new_path();
+                                    cx.arc(0.0, 0.0, radius, 0.0, std::f64::consts::TAU);
+                                    set_rgba(&cx, peer.rgba, 0.10 * alpha);
+                                    cx.fill_preserve()?;
+                                    cx.set_dash(&[4.0, 3.0], 0.0);
+                                    set_rgba(&cx, peer.rgba, 0.85 * alpha);
+                                    cx.set_line_width(1.5);
+                                    cx.stroke()?;
+                                    cx.set_dash(&[], 0.0);
+                                }
+                                Tool::Highlighter => {
+                                    cx.new_path();
+                                    cx.arc(0.0, 0.0, radius, 0.0, std::f64::consts::TAU);
+                                    set_rgba(&cx, peer.rgba, 0.22 * alpha);
+                                    cx.fill_preserve()?;
+                                    set_rgba(&cx, peer.rgba, 0.75 * alpha);
+                                    cx.set_line_width(1.2);
+                                    cx.stroke()?;
+                                }
+                                Tool::Brush | Tool::Shaper => {
+                                    cx.new_path();
+                                    cx.arc(0.0, 0.0, radius, 0.0, std::f64::consts::TAU);
+                                    cx.set_source_rgba(1.0, 1.0, 1.0, 0.65 * alpha);
+                                    cx.set_line_width(2.4);
+                                    cx.stroke_preserve()?;
+                                    set_rgba(&cx, peer.rgba, 0.85 * alpha);
+                                    cx.set_line_width(1.2);
+                                    cx.stroke()?;
+                                }
+                                Tool::Selector | Tool::Typewriter | Tool::Laser => {}
+                            }
+                        } else if tool == Tool::Eraser {
+                            cx.new_path();
+                            cx.arc(0.0, 0.0, 10.0, 0.0, std::f64::consts::TAU);
+                            set_rgba(&cx, peer.rgba, 0.14 * alpha);
+                            cx.fill_preserve()?;
+                            set_rgba(&cx, peer.rgba, 0.75 * alpha);
+                            cx.set_line_width(1.5);
+                            cx.stroke()?;
+                        }
 
-                    cx.set_font_size(12.0);
-                    let badge = match tool_hint(tool) {
-                        Some(hint) => format!("{} · {hint}", peer.name),
-                        None => peer.name.clone(),
-                    };
-                    let extents = cx.text_extents(&badge)?;
-                    set_rgba(&cx, peer.rgba, 0.95 * alpha);
-                    cx.rectangle(11.0, 12.0, extents.x_advance() + 8.0, 18.0);
-                    cx.fill()?;
-                    cx.move_to(15.0, 25.0);
-                    cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
-                    cx.show_text(&badge)?;
-                    cx.new_path();
-                    cx.restore()?;
+                        cx.move_to(0.0, 0.0);
+                        cx.line_to(5.0, 16.0);
+                        cx.line_to(9.0, 10.0);
+                        cx.line_to(15.0, 8.0);
+                        cx.close_path();
+                        set_rgba(&cx, peer.rgba, alpha);
+                        cx.fill_preserve()?;
+                        cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
+                        cx.set_line_width(1.0);
+                        cx.stroke()?;
+
+                        cx.set_font_size(12.0);
+                        let badge = match tool_hint(tool) {
+                            Some(hint) => format!("{} · {hint}", peer.name),
+                            None => peer.name.clone(),
+                        };
+                        let extents = cx.text_extents(&badge)?;
+                        set_rgba(&cx, peer.rgba, 0.95 * alpha);
+                        cx.rectangle(11.0, 12.0, extents.x_advance() + 8.0, 18.0);
+                        cx.fill()?;
+                        cx.move_to(15.0, 25.0);
+                        cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
+                        cx.show_text(&badge)?;
+                        cx.new_path();
+                        cx.restore()?;
+                    }
                 }
-            }
 
-            if !live.local_laser.is_empty() {
-                let local_rgba = live
-                    .peers
-                    .iter()
-                    .find(|p| p.client == live.client)
-                    .map_or(DEFAULT_LOCAL_LASER_RGBA, |p| p.rgba);
-                laser(&cx, &live.local_laser, local_rgba, zoom, now)?;
-            }
+                if !live.local_laser.is_empty() {
+                    let local_rgba = live
+                        .peers
+                        .iter()
+                        .find(|p| p.client == live.client)
+                        .map_or(DEFAULT_LOCAL_LASER_RGBA, |p| p.rgba);
+                    laser(&cx, &live.local_laser, local_rgba, zoom, now)?;
+                }
 
+                Ok(())
+            })();
             snapshot.restore();
+            res?;
         }
     }
 

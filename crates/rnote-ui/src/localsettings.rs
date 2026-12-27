@@ -211,6 +211,52 @@ pub(crate) fn settings_file_path() -> anyhow::Result<PathBuf> {
     Ok(base.join(SETTINGS_DIR_NAME).join(SETTINGS_FILE_NAME))
 }
 
+fn ensure_settings_dir(path: &Path) -> anyhow::Result<()> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        if fs::metadata(parent)?.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    file.write_all(bytes)?;
+    if sync {
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
 fn load_from_path(path: &Path) -> LocalSettings {
     match fs::read_to_string(path) {
         Ok(raw) => match serde_json::from_str::<LocalSettings>(&raw) {
@@ -219,10 +265,21 @@ fn load_from_path(path: &Path) -> LocalSettings {
                 settings
             }
             Err(err) => {
-                warn!(
-                    "Failed to parse local settings '{}', using defaults: {err:?}",
-                    path.display()
-                );
+                let mut bak_name = path.file_name().unwrap_or_default().to_os_string();
+                bak_name.push(".bak");
+                let bak_path = path.with_file_name(bak_name);
+                match write_private_file(&bak_path, raw.as_bytes(), false) {
+                    Ok(()) => warn!(
+                        "Failed to parse local settings '{}', backed up to '{}' and using defaults: {err:?}",
+                        path.display(),
+                        bak_path.display()
+                    ),
+                    Err(bak_err) => warn!(
+                        "Failed to parse local settings '{}' (and failed to back up to '{}': {bak_err:?}), using defaults: {err:?}",
+                        path.display(),
+                        bak_path.display()
+                    ),
+                }
                 LocalSettings::default()
             }
         },
@@ -238,27 +295,39 @@ fn load_from_path(path: &Path) -> LocalSettings {
 }
 
 fn save_to_path(path: &Path, settings: &LocalSettings) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_settings_dir(path)?;
     let tmp = path.with_extension("json.tmp");
     let json = serde_json::to_vec_pretty(settings)?;
-    fs::write(&tmp, json)?;
+    write_private_file(&tmp, &json, true)?;
     fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+    }
     Ok(())
 }
 
 fn lock_settings(path: &Path) -> anyhow::Result<fs::File> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_settings_dir(path)?;
     // The lock must survive replacement of the JSON file by a settings writer.
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("lock"))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock = opts.open(path.with_extension("lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if lock.metadata()?.permissions().mode() & 0o077 != 0 {
+            lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
     lock.lock()?;
     Ok(lock)
 }
@@ -755,5 +824,65 @@ mod tests {
             settings.online_room_history[0].name.as_deref(),
             Some("Board 3")
         );
+    }
+
+    #[test]
+    fn corrupt_settings_are_backed_up_to_bak_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "rnote-local-settings-backup-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join(SETTINGS_FILE_NAME);
+        let bak_path = dir.join("settings.json.bak");
+        let corrupt = b"{corrupt json with room token secret";
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, corrupt).unwrap();
+
+        let fallback = load_from_path(&path);
+        assert_eq!(fallback.color_scheme, "default");
+        assert_eq!(fs::read(&bak_path).unwrap(), corrupt);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bak_mode = fs::metadata(&bak_path).unwrap().permissions().mode();
+            assert_eq!(bak_mode & 0o077, 0);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_files_and_dir_have_restricted_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rnote-local-settings-perms-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join(SETTINGS_FILE_NAME);
+        let tmp_path = path.with_extension("json.tmp");
+        let lock_path = path.with_extension("lock");
+
+        // Pre-create with overly permissive modes to confirm existing paths are tightened.
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&tmp_path, b"stale").unwrap();
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&lock_path, b"").unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _lock = lock_settings(&path).unwrap();
+        save_to_path(&path, &LocalSettings::default()).unwrap();
+
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode();
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode();
+        let lock_mode = fs::metadata(&lock_path).unwrap().permissions().mode();
+        assert_eq!(dir_mode & 0o077, 0);
+        assert_eq!(file_mode & 0o077, 0);
+        assert_eq!(lock_mode & 0o077, 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

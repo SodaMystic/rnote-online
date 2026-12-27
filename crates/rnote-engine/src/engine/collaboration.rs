@@ -729,7 +729,7 @@ fn memory_format_tag(fmt: crate::image::ImageMemoryFormat) -> u8 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RectBits {
+pub(crate) struct RectBits {
     half_extents: [u64; 2],
     affine: [u64; 6],
 }
@@ -763,7 +763,7 @@ impl RectBits {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct BitmapDigest {
+pub(crate) struct BitmapDigest {
     pixel_width: u32,
     pixel_height: u32,
     memory_format: u8,
@@ -777,6 +777,18 @@ struct BitmapDigest {
 }
 
 impl BitmapDigest {
+    fn eq_content(&self, other: &Self) -> bool {
+        self.pixel_width == other.pixel_width
+            && self.pixel_height == other.pixel_height
+            && self.memory_format == other.memory_format
+            && self.data_len == other.data_len
+            && self.data_hash_a == other.data_hash_a
+            && self.data_hash_b == other.data_hash_b
+            && self.image_rect == other.image_rect
+            && self.stroke_rect == other.stroke_rect
+            && self.layer == other.layer
+    }
+
     fn from_bitmap(
         bi: &crate::strokes::BitmapImage,
         layer: StrokeLayer,
@@ -800,7 +812,7 @@ impl BitmapDigest {
 }
 
 #[derive(Debug, Clone)]
-struct EncodedJson {
+pub(crate) struct EncodedJson {
     hash: u64,
     json: Arc<String>,
 }
@@ -831,7 +843,7 @@ impl EncodedJson {
 }
 
 #[derive(Debug, Clone)]
-enum StrokeDigest {
+pub(crate) enum StrokeDigest {
     /// Non-image stroke: JSON omits `chrono_t` so sanitizing `chrono_t` never re-encodes.
     Json {
         encoded: EncodedJson,
@@ -855,6 +867,14 @@ impl StrokeDigest {
                 },
             ) => ta == tb && a.eq_encoded(b),
             (Self::Bitmap(a), Self::Bitmap(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn eq_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Json { encoded: a, .. }, Self::Json { encoded: b, .. }) => a.eq_encoded(b),
+            (Self::Bitmap(a), Self::Bitmap(b)) => a.eq_content(b),
             _ => false,
         }
     }
@@ -1036,6 +1056,127 @@ impl CollaborationState {
             );
         }
         Ok(out)
+    }
+
+    pub(crate) fn refresh_cache_pub(&mut self, engine: &Engine) -> anyhow::Result<Vec<StrokeKey>> {
+        self.refresh_cache(engine)
+    }
+
+    /// Returns a snapshot of all logical (non-trashed, non-unfinished-preview) strokes
+    /// keyed by their durable collaboration UUID.
+    pub(crate) fn snapshot_live(
+        &mut self,
+        engine: &Engine,
+    ) -> anyhow::Result<BTreeMap<String, super::collab_undo::StrokeSnap>> {
+        let active = self.refresh_cache(engine)?;
+        let mut out = BTreeMap::new();
+        for key in active {
+            let id = self.keys[&key].clone();
+            let cached = &self.cache[&key];
+            out.insert(
+                id,
+                super::collab_undo::StrokeSnap {
+                    stroke: Arc::clone(&cached.stroke),
+                    layer: cached.layer,
+                    chrono_t: cached.chrono_t,
+                    digest: cached.digest.clone(),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Returns the current logical (non-trashed, non-unfinished-preview) digest for `id`,
+    /// reading from the cache refreshed by `refresh_cache_pub`.
+    pub(crate) fn live_digest(&self, engine: &Engine, id: &str) -> Option<StrokeDigest> {
+        let unfinished = engine.active_brush().map(|(key, _)| key);
+        let &key = self.ids.get(id)?;
+        if Some(key) == unfinished || engine.store.trashed(key) == Some(true) {
+            return None;
+        }
+        self.cache.get(&key).map(|c| c.digest.clone())
+    }
+
+    /// Inserts or replaces a stroke locally using the exact durable collaboration UUID,
+    /// without modifying `self.baseline` so the next `changes()` propagates it to the server.
+    /// Clears any stale `trashed` flag if restoring a trashed stroke.
+    pub fn apply_local_upsert_with_id(
+        &mut self,
+        engine: &mut Engine,
+        id: &str,
+        stroke: Arc<Stroke>,
+        layer: StrokeLayer,
+        chrono_t: Option<u32>,
+    ) -> WidgetFlags {
+        let existing_key = self.ids.get(id).copied();
+        let key = if let Some(key) =
+            existing_key.filter(|&key| engine.store.get_stroke_ref(key).is_some())
+        {
+            *engine.store.get_stroke_mut(key).unwrap() = (*stroke).clone();
+            if engine.store.trashed(key) == Some(true) {
+                engine.store.set_trashed(key, false);
+            }
+            engine.store.update_geometry_for_stroke(key);
+            engine.store.set_chrono_layer_and_t(key, layer, chrono_t);
+            key
+        } else {
+            let mut owned = (*stroke).clone();
+            owned.update_geometry();
+            let key = engine.store.insert_stroke(owned, Some(layer));
+            if chrono_t.is_some() {
+                engine.store.set_chrono_layer_and_t(key, layer, chrono_t);
+            }
+            if let Some(old_key) = existing_key {
+                self.keys.remove(&old_key);
+                self.cache.remove(&old_key);
+            }
+            self.keys.insert(key, id.to_owned());
+            self.ids.insert(id.to_owned(), key);
+            key
+        };
+
+        engine.store.set_rendering_dirty(key);
+
+        let stroke_arc = engine.store.get_stroke_arc(key).unwrap();
+        let actual_chrono_t = engine.store.chrono_t(key);
+        if let Ok(digest) = Self::digest_stroke(&stroke_arc, layer, actual_chrono_t) {
+            self.cache.insert(
+                key,
+                CachedStroke {
+                    stroke: stroke_arc,
+                    layer,
+                    chrono_t: actual_chrono_t,
+                    digest,
+                },
+            );
+        } else {
+            self.cache.remove(&key);
+        }
+
+        WidgetFlags {
+            store_modified: true,
+            redraw: true,
+            ..WidgetFlags::default()
+        }
+    }
+
+    /// Removes a stroke locally by durable collaboration UUID without modifying `self.baseline`,
+    /// so the next `changes()` emits a delete to the server.
+    pub fn apply_local_delete_with_id(&mut self, engine: &mut Engine, id: &str) -> WidgetFlags {
+        let Some(key) = self.ids.remove(id) else {
+            return WidgetFlags::default();
+        };
+        self.keys.remove(&key);
+        self.cache.remove(&key);
+        if engine.store.remove_stroke(key).is_some() {
+            WidgetFlags {
+                store_modified: true,
+                redraw: true,
+                ..WidgetFlags::default()
+            }
+        } else {
+            WidgetFlags::default()
+        }
     }
 
     fn refresh_cache(&mut self, engine: &Engine) -> anyhow::Result<Vec<StrokeKey>> {

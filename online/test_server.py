@@ -853,6 +853,59 @@ class RoomsTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client2.close()
 
+    async def test_max_rooms_rejected_before_reading_body(self):
+        from unittest.mock import patch
+        import server
+
+        with patch.object(server, 'MAX_ROOMS', 1):
+            with patch.object(server, 'read_json_body', wraps=server.read_json_body) as spy:
+                resp = await self.client.post(
+                    '/rooms',
+                    json={'protocol': 1, 'document': {}, 'strokes': {'s': {'stroke': {'brushstroke': {}}, 'layer': 'document'}}},
+                )
+                self.assertEqual(resp.status, 503)
+                self.assertEqual(spy.call_count, 0)
+
+    async def test_stale_http_clients_evicted_at_peer_limit(self):
+        import time
+        import server
+
+        room = self.client.app[server.ROOMS][self.room.rsplit('/', 1)[1]]
+        orig_peers = server.MAX_PEERS
+        server.MAX_PEERS = 2
+        try:
+            self.assertEqual((await self.send('a', 1, 0)).status, 200)
+            self.assertEqual((await self.send('b', 1, 0)).status, 200)
+            # Recently active HTTP clients still block a 3rd client.
+            self.assertEqual((await self.send('c', 1, 0)).status, 503)
+            # Once client 'a' is idle past HTTP_ACTIVE_TTL, admission evicts 'a' without waiting 300s.
+            room.clients['a' * 16].last_seen = time.monotonic() - (server.HTTP_ACTIVE_TTL + 1.0)
+            self.assertEqual((await self.send('c', 1, 0)).status, 200)
+            self.assertNotIn('a' * 16, room.clients)
+        finally:
+            server.MAX_PEERS = orig_peers
+
+    async def test_validate_strokes_segments_must_be_list(self):
+        good = {'s': {'stroke': {'brushstroke': {'path': {'segments': []}}}, 'layer': 'document'}}
+        self.assertEqual((await self.send('a', 1, 0, good)).status, 200)
+        for bad_segments in ({}, 'abc', 42, None):
+            with self.subTest(bad_segments=bad_segments):
+                bad = {'s': {'stroke': {'brushstroke': {'path': {'segments': bad_segments}}}, 'layer': 'document'}}
+                self.assertEqual((await self.send('a', 2, 1, bad)).status, 400)
+
+    async def test_room_events_stored_as_serialized_bytes(self):
+        import server
+
+        resp = await self.send('a', 1, 0, {'s1': {'stroke': {'shapestroke': {'v': 1}}, 'layer': 'document'}})
+        self.assertEqual(resp.status, 200)
+        room = self.client.app[server.ROOMS][self.room.rsplit('/', 1)[1]]
+        self.assertEqual(len(room.events), 1)
+        rev, cid, raw = room.events[0]
+        self.assertEqual(rev, 1)
+        self.assertEqual(cid, 'a' * 16)
+        self.assertIsInstance(raw, bytes)
+        self.assertEqual(room.log_bytes, len(raw))
+
 
 if __name__ == '__main__':
     unittest.main()

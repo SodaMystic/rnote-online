@@ -524,32 +524,34 @@ mod imp {
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
             let obj = self.obj();
 
-            if let Err(e) = || -> anyhow::Result<()> {
-                let clip_bounds = if let Some(parent) = obj.parent() {
-                    Aabb::new_positive(
-                        parent
-                            .compute_point(&*obj, &graphene::Point::zero())
-                            .unwrap()
-                            .to_p2d_vec(),
-                        Vector2::new(parent.width() as f64, parent.height() as f64),
-                    )
-                } else {
-                    obj.bounds()
-                };
-                // push the clip
-                snapshot.push_clip(&graphene::Rect::from_p2d_aabb(clip_bounds));
+            let clip_bounds = if let Some(parent) = obj.parent() {
+                Aabb::new_positive(
+                    parent
+                        .compute_point(&*obj, &graphene::Point::zero())
+                        .unwrap()
+                        .to_p2d_vec(),
+                    Vector2::new(parent.width() as f64, parent.height() as f64),
+                )
+            } else {
+                obj.bounds()
+            };
+            // push the clip
+            snapshot.push_clip(&graphene::Rect::from_p2d_aabb(clip_bounds));
 
+            let res = (|| -> anyhow::Result<()> {
                 // Draw the entire engine
                 self.engine
                     .borrow()
                     .draw_to_gtk_snapshot(snapshot, obj.bounds())?;
                 crate::collaboration::live::draw(&obj, snapshot)?;
                 obj.draw_cursor_ring(snapshot);
-
-                // pop the clip
-                snapshot.pop();
                 Ok(())
-            }() {
+            })();
+
+            // pop the clip
+            snapshot.pop();
+
+            if let Err(e) = res {
                 error!("Snapshot canvas failed , Err: {e:?}");
             }
         }
@@ -979,7 +981,14 @@ impl RnCanvas {
     }
 
     #[allow(unused)]
-    pub(super) fn emit_handle_widget_flags(&self, widget_flags: WidgetFlags) {
+    pub(super) fn emit_handle_widget_flags(&self, mut widget_flags: WidgetFlags) {
+        if self.is_online() {
+            let recorded = crate::collaboration::flush_pending_collab_undo(self);
+            if recorded || widget_flags.hide_undo.is_some() || widget_flags.hide_redo.is_some() {
+                widget_flags.hide_undo = Some(!crate::collaboration::can_undo(self));
+                widget_flags.hide_redo = Some(!crate::collaboration::can_redo(self));
+            }
+        }
         if widget_flags.store_modified {
             crate::collaboration::live::on_store_modified(self);
         }

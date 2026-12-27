@@ -1,5 +1,6 @@
 // Modules
 pub mod animation;
+pub mod collab_undo;
 pub mod collaboration;
 pub mod config;
 pub mod export;

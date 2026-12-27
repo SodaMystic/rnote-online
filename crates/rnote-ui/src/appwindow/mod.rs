@@ -408,16 +408,26 @@ impl RnAppWindow {
         }
         if is_active_tab {
             if let Some(hide_undo) = widget_flags.hide_undo {
+                let sensitive = if canvas.is_online() {
+                    crate::collaboration::can_undo(canvas)
+                } else {
+                    !hide_undo && !canvas.engine_ref().collaboration_active
+                };
                 self.overlays()
                     .penpicker()
                     .undo_button()
-                    .set_sensitive(!hide_undo && !canvas.engine_ref().collaboration_active);
+                    .set_sensitive(sensitive);
             }
             if let Some(hide_redo) = widget_flags.hide_redo {
+                let sensitive = if canvas.is_online() {
+                    crate::collaboration::can_redo(canvas)
+                } else {
+                    !hide_redo && !canvas.engine_ref().collaboration_active
+                };
                 self.overlays()
                     .penpicker()
                     .redo_button()
-                    .set_sensitive(!hide_redo && !canvas.engine_ref().collaboration_active);
+                    .set_sensitive(sensitive);
             }
         }
         if let Some(enable_text_input) = widget_flags.enable_text_input {
@@ -866,8 +876,16 @@ impl RnAppWindow {
             let pen_sounds = canvas.engine_ref().pen_sounds();
             let snap_positions = self.engine_config().read().snap_positions;
             let total_zoom = canvas.engine_ref().camera.total_zoom();
-            let can_undo = canvas.engine_ref().can_undo();
-            let can_redo = canvas.engine_ref().can_redo();
+            let can_undo = if canvas.is_online() {
+                crate::collaboration::can_undo(&canvas)
+            } else {
+                canvas.engine_ref().can_undo()
+            };
+            let can_redo = if canvas.is_online() {
+                crate::collaboration::can_redo(&canvas)
+            } else {
+                canvas.engine_ref().can_redo()
+            };
             let visual_debug = self.engine_config().read().visual_debug;
 
             self.overlays()

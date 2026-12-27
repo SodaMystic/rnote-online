@@ -828,6 +828,193 @@ class WsTransportTest(unittest.IsolatedAsyncioTestCase):
         finally:
             server.MAX_LOG_BYTES = orig_log
 
+    async def test_ordered_durable_broadcast_when_first_compresses_slower(self):
+        import time
+
+        ws_a, _cid_a, _ = await self.connect_peer()
+        try:
+            room = self.app[server.ROOMS][self.token]
+            orig_encode = ws_mod._encode_raw_json_frame_sync
+
+            def delayed_encode(raw: bytes, gzip_min_bytes: int):
+                if b'"revision":1' in raw:
+                    time.sleep(0.08)
+                return orig_encode(raw, gzip_min_bytes)
+
+            ev1 = {"revision": 1, "client": "sender-1", "upserts": {"s1": {"pad": "a" * 5000}}, "deletes": []}
+            ev2 = {"revision": 2, "client": "sender-1", "upserts": {"s2": {}}, "deletes": []}
+
+            with patch.object(ws_mod, "_encode_raw_json_frame_sync", side_effect=delayed_encode):
+                await asyncio.gather(
+                    room.ws.broadcast_durable(
+                        exclude_client="sender-1",
+                        revision=1,
+                        event=ev1,
+                        dump_fn=server.dump_compact,
+                        gzip_min_bytes=server.GZIP_MIN_BYTES,
+                    ),
+                    room.ws.broadcast_durable(
+                        exclude_client="sender-1",
+                        revision=2,
+                        event=ev2,
+                        dump_fn=server.dump_compact,
+                        gzip_min_bytes=server.GZIP_MIN_BYTES,
+                    ),
+                )
+
+            m1 = await self.recv_json(ws_a, expect_gzip=True)
+            m2 = await self.recv_json(ws_a, expect_gzip=False)
+            self.assertEqual([m1["revision"], m2["revision"]], [1, 2])
+        finally:
+            await ws_a.close()
+
+    async def test_slow_peer_does_not_block_sender_and_overflow_drops_or_closes(self):
+        ws_a, _cid_a, _ = await self.connect_peer()
+        ws_b, _cid_b, _ = await self.connect_peer()
+        ws_slow, _cid_slow, _ = await self.connect_peer()
+        try:
+            # Drain peers broadcasts
+            self.assertEqual((await self.recv_json(ws_a))["type"], "peers")
+            self.assertEqual((await self.recv_json(ws_a))["type"], "peers")
+            self.assertEqual((await self.recv_json(ws_b))["type"], "peers")
+
+            room = self.app[server.ROOMS][self.token]
+            slow_peer = room.ws.peers_by_client[_cid_slow]
+
+            gate = asyncio.Event()
+
+            async def blocked_send(_data):
+                await gate.wait()
+
+            # Block the slow peer's underlying socket send indefinitely.
+            with patch.object(slow_peer.ws, "send_bytes", side_effect=blocked_send), patch.object(
+                slow_peer.ws, "send_str", side_effect=blocked_send
+            ):
+                # Sender commits & broadcasts live frame -> healthy peer B receives immediately.
+                await ws_a.send_bytes(pack_cursor(1, 5.0, 6.0))
+                live_b = await self.recv_binary(ws_b, timeout=1.0)
+                self.assertEqual(live_b[0], ws_mod.OP_CURSOR)
+
+                await ws_a.send_json({
+                    "type": "commit",
+                    "seq": 1,
+                    "since": 0,
+                    "upserts": {"fast": {"stroke": {"brushstroke": {}}, "layer": "document"}},
+                    "deletes": [],
+                })
+                ack = await self.recv_json(ws_a, timeout=1.0)
+                self.assertEqual(ack["revision"], 1)
+                push_b = await self.recv_json(ws_b, timeout=1.0)
+                self.assertEqual(push_b["revision"], 1)
+
+                # Live queue overflow drops oldest frames without disconnecting.
+                for i in range(ws_mod.LIVE_QUEUE_MAX + 5):
+                    slow_peer.enqueue_frame(True, bytes([ws_mod.OP_HIDE]), live=True)
+                self.assertLessEqual(len(slow_peer._live_queue), ws_mod.LIVE_QUEUE_MAX)
+                self.assertIsNone(slow_peer._closed_reason)
+
+                # Durable queue overflow triggers fatal close & unregisters peer.
+                orig_max = ws_mod.DURABLE_QUEUE_MAX
+                ws_mod.DURABLE_QUEUE_MAX = 2
+                try:
+                    for _ in range(5):
+                        slow_peer.enqueue_frame(False, "{}", live=False)
+                finally:
+                    ws_mod.DURABLE_QUEUE_MAX = orig_max
+                self.assertIsNotNone(slow_peer._closed_reason)
+                self.assertNotIn(slow_peer.peer_id, room.ws.peers_by_id)
+                gate.set()
+        finally:
+            await ws_a.close()
+            await ws_b.close()
+            await ws_slow.close()
+
+    async def test_replaced_peer_ignored_in_handler(self):
+        cid = str(uuid4())
+        ws_old, _, w_old = await self.connect_peer(client_id=cid)
+        room = self.app[server.ROOMS][self.token]
+        old_peer = room.ws.peers_by_id[w_old["peer_id"]]
+        ws_new, _, _w_new = await self.connect_peer(client_id=cid)
+        try:
+            self.assertIsNot(room.ws.peers_by_id.get(old_peer.peer_id), old_peer)
+            # Send a commit referencing the replaced peer's old frame directly through ws_old;
+            # room revision must remain 0.
+            await ws_old.send_json({
+                "type": "commit",
+                "seq": 1,
+                "since": 0,
+                "upserts": {"stale": {"stroke": {"brushstroke": {}}, "layer": "document"}},
+                "deletes": [],
+            })
+            await asyncio.sleep(0.05)
+            snap = await (await self.client.get(self.room)).json()
+            self.assertEqual(snap["revision"], 0)
+            self.assertEqual(snap["strokes"], {})
+        finally:
+            await ws_old.close()
+            await ws_new.close()
+
+    async def test_op_ink_points_coord_bound_and_invalid_frame_no_touch(self):
+        ws_a, cid_a, _ = await self.connect_peer()
+        try:
+            room = self.app[server.ROOMS][self.token]
+            peer_a = room.ws.peers_by_client[cid_a]
+
+            # Start stroke near the 1e9 coordinate boundary.
+            near_max = 1e9 - 1.0
+            await ws_a.send_bytes(pack_ink_begin("edge", near_max, 0.0, 100, 1.0, (0, 0, 0, 255)))
+            await ws_a.send_json({"type": "ping"})
+            self.assertEqual((await self.recv_json(ws_a))["type"], "pong")
+
+            room.touched -= 100.0
+            touched_before = room.touched
+
+            # Delta (+20 -> +2.0) crosses 1e9; frame must be dropped and NOT touch room or mutate stroke.
+            overflow_frame = pack_ink_points("edge", [(20, 0, 100)])
+            self.assertIsNone(ws_mod._parse_and_apply_live_frame(peer_a, overflow_frame))
+            self.assertEqual(peer_a.active_strokes["edge"].last_x, near_max)
+            await ws_a.send_bytes(overflow_frame)
+            await ws_a.send_bytes(pack_cursor(99, 0.0, 0.0))  # invalid tool
+            await asyncio.sleep(0.05)
+            self.assertEqual(room.touched, touched_before)
+        finally:
+            await ws_a.close()
+
+    async def test_ack_precedes_next_durable_on_committing_peer(self):
+        ws_a, _cid_a, _ = await self.connect_peer()
+        ws_b, _cid_b, _ = await self.connect_peer()
+        try:
+            self.assertEqual((await self.recv_json(ws_a))["type"], "peers")
+
+            await ws_a.send_json({
+                "type": "commit",
+                "seq": 1,
+                "since": 0,
+                "upserts": {"a1": {"stroke": {"brushstroke": {}}, "layer": "document"}},
+                "deletes": [],
+            })
+            # Wait for B to observe rev 1, then immediately commit rev 2.
+            push1 = await self.recv_json(ws_b)
+            self.assertEqual(push1["type"], "durable")
+            self.assertEqual(push1["revision"], 1)
+            await ws_b.send_json({
+                "type": "commit",
+                "seq": 1,
+                "since": 1,
+                "upserts": {"b2": {"stroke": {"brushstroke": {}}, "layer": "document"}},
+                "deletes": [],
+            })
+            # A MUST receive ack(1) strictly before durable(2)!
+            m1 = await self.recv_json(ws_a)
+            m2 = await self.recv_json(ws_a)
+            self.assertEqual(m1["type"], "ack")
+            self.assertEqual(m1["revision"], 1)
+            self.assertEqual(m2["type"], "durable")
+            self.assertEqual(m2["revision"], 2)
+        finally:
+            await ws_a.close()
+            await ws_b.close()
+
 
 if __name__ == "__main__":
     unittest.main()

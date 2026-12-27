@@ -317,6 +317,10 @@ impl RnBrushPage {
         );
 
         // Marker opacity
+        imp.marker_opacity_scale.set_range(
+            BrushConfig::MARKER_OPACITY_MIN * 100.0,
+            BrushConfig::MARKER_OPACITY_MAX * 100.0,
+        );
         imp.marker_opacity_scale.connect_value_changed(clone!(
             #[weak(rename_to=brushpage)]
             self,

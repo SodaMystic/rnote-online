@@ -135,7 +135,9 @@ impl BrushConfig {
     pub const STROKE_WIDTH_MIN: f64 = 0.1;
     pub const STROKE_WIDTH_MAX: f64 = 500.0;
     pub const MARKER_OPACITY_MIN: f64 = 0.05;
-    pub const MARKER_OPACITY_MAX: f64 = 1.0;
+    /// Kept below the 0.99 legacy opaque highlighter threshold so user-selected
+    /// marker opacity always renders directly without being forced down to 0.45.
+    pub const MARKER_OPACITY_MAX: f64 = 0.98;
     pub const MARKER_OPACITY_DEFAULT: f64 = 0.45;
 
     pub(crate) fn layer_for_current_options(&self) -> StrokeLayer {
@@ -155,9 +157,12 @@ impl BrushConfig {
         match &self.style {
             BrushStyle::Marker => {
                 let MarkerOptions(mut options) = self.marker_options.clone();
-                let opacity = self
-                    .marker_opacity
-                    .clamp(Self::MARKER_OPACITY_MIN, Self::MARKER_OPACITY_MAX);
+                let opacity = if self.marker_opacity.is_finite() {
+                    self.marker_opacity
+                } else {
+                    Self::MARKER_OPACITY_DEFAULT
+                }
+                .clamp(Self::MARKER_OPACITY_MIN, Self::MARKER_OPACITY_MAX);
                 if let Some(ref mut c) = options.stroke_color {
                     c.a = opacity;
                 }
@@ -180,5 +185,37 @@ impl BrushConfig {
                 Style::Textured(options)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rnote_compose::Color;
+
+    #[test]
+    fn marker_opacity_clamps_below_legacy_opaque_threshold() {
+        let mut config = BrushConfig {
+            style: BrushStyle::Marker,
+            marker_opacity: 1.0,
+            ..Default::default()
+        };
+        config.marker_options.stroke_color = Some(Color::BLACK);
+        config.marker_options.fill_color = Some(Color::BLACK);
+
+        let style = config.style_for_current_options();
+        let stroke_a = style.stroke_color().unwrap().a;
+        let fill_a = style.fill_color().unwrap().a;
+
+        assert_eq!(stroke_a, BrushConfig::MARKER_OPACITY_MAX);
+        assert_eq!(fill_a, BrushConfig::MARKER_OPACITY_MAX);
+        assert!(stroke_a < 0.99);
+
+        config.marker_opacity = f64::NAN;
+        let nan_style = config.style_for_current_options();
+        assert_eq!(
+            nan_style.stroke_color().unwrap().a,
+            BrushConfig::MARKER_OPACITY_DEFAULT
+        );
     }
 }

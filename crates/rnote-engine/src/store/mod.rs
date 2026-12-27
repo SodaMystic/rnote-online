@@ -30,6 +30,13 @@ slotmap::new_key_type! {
     pub struct StrokeKey;
 }
 
+/// Pending collaborative undo/redo record action captured while `history_disabled` is true.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingCollabRecord {
+    Record,
+    Coalesce,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename = "history_entry")]
 pub struct HistoryEntry {
@@ -96,6 +103,9 @@ pub struct StrokeStore {
     /// When true (during online collaboration), skip recording whole-store history snapshots.
     #[serde(skip)]
     pub(crate) history_disabled: bool,
+    /// Pending collaborative undo/redo record action captured while `history_disabled` is true.
+    #[serde(skip)]
+    pub pending_collab_record: Option<PendingCollabRecord>,
     /// An rtree backed by the slotmap store, for faster spatial queries.
     ///
     /// Needs to be updated with `update_with_key()` when strokes changed their geometry or position!
@@ -117,6 +127,7 @@ impl Default for StrokeStore {
             history: VecDeque::from(vec![HistoryEntry::default()]),
             live_index: 0,
             history_disabled: false,
+            pending_collab_record: None,
 
             key_tree: KeyTree::default(),
 
@@ -201,6 +212,7 @@ impl StrokeStore {
         let mut widget_flags = WidgetFlags::default();
 
         if self.history_disabled {
+            self.pending_collab_record = Some(PendingCollabRecord::Record);
             widget_flags.hide_undo = Some(true);
             widget_flags.hide_redo = Some(true);
             return widget_flags;
@@ -239,6 +251,9 @@ impl StrokeStore {
         let mut widget_flags = WidgetFlags::default();
 
         if self.history_disabled {
+            if self.pending_collab_record.is_none() {
+                self.pending_collab_record = Some(PendingCollabRecord::Coalesce);
+            }
             widget_flags.hide_undo = Some(true);
             widget_flags.hide_redo = Some(true);
             return widget_flags;
@@ -315,12 +330,18 @@ impl StrokeStore {
         self.live_index < self.history.len() - 1
     }
 
+    /// Takes and clears any pending collaborative undo/redo record action.
+    pub fn take_pending_collab_record(&mut self) -> Option<PendingCollabRecord> {
+        self.pending_collab_record.take()
+    }
+
     /// Clear the history.
     pub(crate) fn clear_history(&mut self, initial_state: HistoryEntry) -> WidgetFlags {
         let mut widget_flags = WidgetFlags::default();
 
         self.history = VecDeque::from(vec![initial_state]);
         self.live_index = 0;
+        self.pending_collab_record = None;
 
         widget_flags.hide_undo = Some(true);
         widget_flags.hide_redo = Some(true);

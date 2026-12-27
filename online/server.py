@@ -13,14 +13,14 @@ import sys
 import time
 import unicodedata
 import zlib
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from aiohttp import WSCloseCode, http_exceptions, web
 from live import MAX_BODY as LIVE_MAX_BODY
 from live import LiveRoom
-from ws import WsRoom, make_ws_handler
+from ws import WsPeer, WsRoom, make_ws_handler
 
 MAX_STROKES = 20_000
 MAX_ROOMS = 100
@@ -30,14 +30,19 @@ MAX_STATE_BYTES = 24 * 1024 * 1024
 MAX_BLOB_BYTES = 16 * 1024 * 1024
 MAX_ROOM_BLOBS_BYTES = 128 * 1024 * 1024
 MAX_ROOM_BLOBS = 512
+BLOB_CACHE_MAX_BYTES = 32 * 1024 * 1024
+MAX_IMAGE_DIM = 8192
+MAX_IMAGE_PIXELS = 16_777_216
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
+_BODY_CONCURRENCY = 4
 MAX_LOG_BYTES = 32 * 1024 * 1024
 REQUEST_MAX_BYTES = MAX_STATE_BYTES + 1024 * 1024
 GZIP_MIN_BYTES = 4096
 MAX_WAIT_SECS = 15.0
 TTL = 24 * 60 * 60
 CLIENT_TTL = 5 * 60
+HTTP_ACTIVE_TTL = 30.0
 AUTOSAVE_INTERVAL = 10.0
 DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "rooms_data"
 VALID_STROKE_VARIANTS = frozenset({
@@ -93,11 +98,53 @@ class Room:
     snapshot_cache_gzip: bytes | None = None
     active_waiters: set[str] = field(default_factory=set)
     blobs: dict[str, bytes] = field(default_factory=dict)
+    blob_meta: dict[str, tuple[int, str]] = field(default_factory=dict)
     blobs_bytes: int = 0
     blob_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     live: LiveRoom = field(default_factory=LiveRoom)
     ws: WsRoom = field(default_factory=WsRoom)
     name: str | None = None
+
+
+class _BlobLruCache:
+    """Bounded global LRU byte cache for disk-backed blobs."""
+
+    def __init__(self, max_bytes: int = BLOB_CACHE_MAX_BYTES):
+        self.max_bytes = max_bytes
+        self._entries: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+        self.total_bytes = 0
+
+    def get(self, key: tuple[str, str]) -> bytes | None:
+        data = self._entries.get(key)
+        if data is None:
+            return None
+        self._entries.move_to_end(key)
+        return data
+
+    def put(self, key: tuple[str, str], data: bytes) -> None:
+        size = len(data)
+        if size > self.max_bytes:
+            return
+        old = self._entries.pop(key, None)
+        if old is not None:
+            self.total_bytes -= len(old)
+        while self._entries and self.total_bytes + size > self.max_bytes:
+            _k, evicted = self._entries.popitem(last=False)
+            self.total_bytes -= len(evicted)
+        self._entries[key] = data
+        self.total_bytes += size
+
+    def remove_room(self, token: str) -> None:
+        to_delete = [k for k in self._entries if k[0] == token]
+        for key in to_delete:
+            data = self._entries.pop(key)
+            self.total_bytes -= len(data)
+
+
+class _InvalidBlobError(Exception):
+    def __init__(self, status: int, message: str):
+        self.status = status
+        self.message = message
 
 
 class _PayloadTooLargeError(Exception):
@@ -315,19 +362,22 @@ def validate_strokes(strokes):
                     raise web.HTTPBadRequest(text="Invalid blob id")
         elif stroke_kind == "brushstroke":
             path = stroke_body.get("path")
-            if isinstance(path, dict) and "lineto_d1000" in path:
-                if "segments" in path:
+            if isinstance(path, dict):
+                if "segments" in path and not isinstance(path["segments"], list):
                     raise web.HTTPBadRequest(text="Invalid brushstroke path")
-                deltas = path["lineto_d1000"]
-                if (
-                    not isinstance(deltas, list)
-                    or not 3 <= len(deltas) <= 300_000
-                    or len(deltas) % 3 != 0
-                ):
-                    raise web.HTTPBadRequest(text="Invalid brushstroke lineto_d1000")
-                for item in deltas:
-                    if type(item) is not int or abs(item) > 2_000_000_000_000:
-                        raise web.HTTPBadRequest(text="Invalid brushstroke lineto_d1000 value")
+                if "lineto_d1000" in path:
+                    if "segments" in path:
+                        raise web.HTTPBadRequest(text="Invalid brushstroke path")
+                    deltas = path["lineto_d1000"]
+                    if (
+                        not isinstance(deltas, list)
+                        or not 3 <= len(deltas) <= 300_000
+                        or len(deltas) % 3 != 0
+                    ):
+                        raise web.HTTPBadRequest(text="Invalid brushstroke lineto_d1000")
+                    for item in deltas:
+                        if type(item) is not int or abs(item) > 2_000_000_000_000:
+                            raise web.HTTPBadRequest(text="Invalid brushstroke lineto_d1000 value")
         layer_val = value["layer"]
         if isinstance(layer_val, str):
             if layer_val not in VALID_LAYER_STRINGS:
@@ -371,6 +421,68 @@ def _detect_blob_content_type(data: bytes) -> str | None:
     return None
 
 
+def _parse_png_dimensions(data: bytes) -> tuple[int, int]:
+    if len(data) < 33:
+        raise _InvalidBlobError(400, "Truncated PNG header")
+    ihdr_len = int.from_bytes(data[8:12], "big")
+    chunk_type = data[12:16]
+    if ihdr_len != 13 or chunk_type != b"IHDR":
+        raise _InvalidBlobError(400, "Invalid PNG IHDR chunk")
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    return width, height
+
+
+def _parse_jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    length = len(data)
+    if length < 4 or data[0:2] != b"\xff\xd8":
+        raise _InvalidBlobError(400, "Invalid JPEG header")
+    pos = 2
+    while pos < length:
+        if data[pos] != 0xFF:
+            raise _InvalidBlobError(400, "Corrupt JPEG marker stream")
+        while pos < length and data[pos] == 0xFF:
+            pos += 1
+        if pos >= length:
+            raise _InvalidBlobError(400, "Truncated JPEG marker")
+        marker = data[pos]
+        pos += 1
+        if marker in (0xD9, 0xDA):
+            raise _InvalidBlobError(400, "JPEG missing SOF segment")
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker == 0x00 or marker == 0xD8:
+            raise _InvalidBlobError(400, "Invalid JPEG marker")
+        if pos + 2 > length:
+            raise _InvalidBlobError(400, "Truncated JPEG segment length")
+        seg_len = int.from_bytes(data[pos : pos + 2], "big")
+        if seg_len < 2 or pos + seg_len > length:
+            raise _InvalidBlobError(400, "Invalid JPEG segment length")
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if seg_len < 7:
+                raise _InvalidBlobError(400, "Invalid JPEG SOF segment")
+            height = int.from_bytes(data[pos + 3 : pos + 5], "big")
+            width = int.from_bytes(data[pos + 5 : pos + 7], "big")
+            return width, height
+        pos += seg_len
+    raise _InvalidBlobError(400, "JPEG missing SOF segment")
+
+
+def _validate_blob_image(data: bytes) -> str:
+    content_type = _detect_blob_content_type(data)
+    if content_type is None:
+        raise _InvalidBlobError(400, "Unsupported blob format")
+    if content_type == "image/png":
+        width, height = _parse_png_dimensions(data)
+    else:
+        width, height = _parse_jpeg_dimensions(data)
+    if width <= 0 or height <= 0:
+        raise _InvalidBlobError(400, "Invalid image dimensions")
+    if width > MAX_IMAGE_DIM or height > MAX_IMAGE_DIM or width * height > MAX_IMAGE_PIXELS:
+        raise _InvalidBlobError(413, "Image dimensions exceed limit")
+    return content_type
+
+
 def _room_blobs_dir(state_dir: Path, token: str) -> Path:
     return state_dir / f"{token}.blobs"
 
@@ -400,17 +512,17 @@ def _save_blob_file(state_dir: Path, token: str, blob_id: str, data: bytes) -> N
     os.replace(tmp, target)
 
 
-def _load_room_blobs_from_dir(state_dir: Path, token: str) -> tuple[dict[str, bytes], int]:
-    blobs: dict[str, bytes] = {}
+def _load_room_blobs_from_dir(state_dir: Path, token: str) -> tuple[dict[str, tuple[int, str]], int]:
+    blob_meta: dict[str, tuple[int, str]] = {}
     blobs_bytes = 0
     blobs_dir = _room_blobs_dir(state_dir, token)
     if not blobs_dir.is_dir():
-        return blobs, blobs_bytes
+        return blob_meta, blobs_bytes
     for path in sorted(blobs_dir.iterdir()):
         blob_id = path.name
         if not _is_valid_blob_id(blob_id):
             continue
-        if len(blobs) >= MAX_ROOM_BLOBS:
+        if len(blob_meta) >= MAX_ROOM_BLOBS:
             break
         try:
             if path.is_symlink() or not path.is_file():
@@ -431,13 +543,15 @@ def _load_room_blobs_from_dir(state_dir: Path, token: str) -> tuple[dict[str, by
             or blobs_bytes + len(data) > MAX_ROOM_BLOBS_BYTES
         ):
             continue
-        if _detect_blob_content_type(data) is None:
+        try:
+            content_type = _validate_blob_image(data)
+        except _InvalidBlobError:
             continue
         if hashlib.sha256(data).hexdigest() != blob_id:
             continue
-        blobs[blob_id] = data
+        blob_meta[blob_id] = (len(data), content_type)
         blobs_bytes += len(data)
-    return blobs, blobs_bytes
+    return blob_meta, blobs_bytes
 
 
 def _delete_room_blobs_dir(state_dir: Path, token: str) -> None:
@@ -547,7 +661,7 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
             doc_bytes = len(doc_raw)
             if doc_bytes + strokes_bytes > MAX_STATE_BYTES:
                 continue
-            blobs, blobs_bytes = _load_room_blobs_from_dir(state_dir, token)
+            blob_meta, blobs_bytes = _load_room_blobs_from_dir(state_dir, token)
             raw_name = data.get("name")
             name = sanitize_room_name(raw_name) if isinstance(raw_name, str) else None
             age = max(0.0, now_wall - updated_at)
@@ -562,7 +676,7 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
                 updated_at=updated_at,
                 saved_updated_at=updated_at,
                 dirty=False,
-                blobs=blobs,
+                blob_meta=blob_meta,
                 blobs_bytes=blobs_bytes,
                 name=name,
             )
@@ -596,20 +710,7 @@ async def _flush_room(
         room.saved_updated_at = max(room.saved_updated_at, updated_at)
 
 
-async def read_json_body(request, max_bytes=None):
-    if max_bytes is None:
-        max_bytes = REQUEST_MAX_BYTES
-    encodings = request.headers.getall("Content-Encoding", [])
-    if len(encodings) > 1:
-        raise web.HTTPBadRequest(text="Unsupported Content-Encoding")
-    encoding = encodings[0].strip().lower() if encodings else ""
-    if encoding not in ("", "identity", "gzip"):
-        raise web.HTTPBadRequest(text="Unsupported Content-Encoding")
-    is_gzip = encoding == "gzip"
-    if request.content_length is not None and request.content_length > max_bytes:
-        raise web.HTTPRequestEntityTooLarge(
-            max_size=max_bytes, actual_size=request.content_length
-        )
+async def _read_json_body_inner(request, max_bytes: int, is_gzip: bool):
     body = bytearray()
     chunk_size = min(64 * 1024, max_bytes + 1)
     try:
@@ -642,20 +743,47 @@ async def read_json_body(request, max_bytes=None):
     return data, raw
 
 
-def get_room(request):
+async def read_json_body(request, max_bytes=None):
+    if max_bytes is None:
+        max_bytes = REQUEST_MAX_BYTES
+    encodings = request.headers.getall("Content-Encoding", [])
+    if len(encodings) > 1:
+        raise web.HTTPBadRequest(text="Unsupported Content-Encoding")
+    encoding = encodings[0].strip().lower() if encodings else ""
+    if encoding not in ("", "identity", "gzip"):
+        raise web.HTTPBadRequest(text="Unsupported Content-Encoding")
+    is_gzip = encoding == "gzip"
+    if request.content_length is not None and request.content_length > max_bytes:
+        raise web.HTTPRequestEntityTooLarge(
+            max_size=max_bytes, actual_size=request.content_length
+        )
+    use_sem = (
+        is_gzip
+        or request.content_length is None
+        or request.content_length >= GZIP_MIN_BYTES
+    )
+    if use_sem:
+        async with request.app[BODY_SEMAPHORE]:
+            return await _read_json_body_inner(request, max_bytes, is_gzip)
+    return await _read_json_body_inner(request, max_bytes, is_gzip)
+
+
+def get_room(request, *, touch: bool = True):
     room = request.app[ROOMS].get(request.match_info["room"])
     if room is None:
         raise web.HTTPNotFound(text="Room not found or expired")
-    room.touched = time.monotonic()
-    room.updated_at = time.time()
+    if touch:
+        room.touched = time.monotonic()
+        room.updated_at = time.time()
     return room
 
 
-def prune_stale_clients(room: Room, now: float):
+def prune_stale_clients(room: Room, now: float, ttl: float | None = None):
+    max_idle = CLIENT_TTL if ttl is None else ttl
     active_ws = room.ws.client_ids()
     stale = [
         cid for cid, rec in room.clients.items()
-        if now - rec.last_seen > CLIENT_TTL
+        if now - rec.last_seen > max_idle
         and cid not in active_ws
         and cid not in room.active_waiters
     ]
@@ -663,14 +791,76 @@ def prune_stale_clients(room: Room, now: float):
         del room.clients[cid]
 
 
+def admit_peer(room: Room, client: str, now: float) -> bool:
+    live_peers = room.active_waiters | room.ws.client_ids()
+    if client in live_peers or client in room.clients:
+        return True
+    if len(live_peers | room.clients.keys()) < MAX_PEERS:
+        return True
+    prune_stale_clients(room, now)
+    if len(live_peers | room.clients.keys()) < MAX_PEERS:
+        return True
+    idle_ttl = min(CLIENT_TTL, HTTP_ACTIVE_TTL)
+    idle = sorted(
+        (
+            (rec.last_seen, cid)
+            for cid, rec in room.clients.items()
+            if cid not in live_peers and now - rec.last_seen > idle_ttl
+        ),
+        key=lambda item: item[0],
+    )
+    need = len(live_peers | room.clients.keys()) - MAX_PEERS + 1
+    for _last_seen, cid in idle[:need]:
+        del room.clients[cid]
+    return len(live_peers | room.clients.keys()) < MAX_PEERS
+
+
+def _build_event_bytes(
+    revision: int,
+    client: str,
+    upsert_raw: dict[str, bytes],
+    deletes: list[str],
+) -> bytes:
+    parts = [
+        b'{"revision":',
+        str(revision).encode(),
+        b',"client":',
+        json.dumps(client, allow_nan=False).encode(),
+        b',"upserts":{',
+    ]
+    for i, (key, val_raw) in enumerate(upsert_raw.items()):
+        if i:
+            parts.append(b",")
+        parts.append(json.dumps(key, allow_nan=False).encode())
+        parts.append(b":")
+        parts.append(val_raw)
+    parts.append(b'},"deletes":')
+    parts.append(dump_compact(deletes))
+    parts.append(b"}")
+    return b"".join(parts)
+
+
+def _build_exchange_response_bytes(revision: int, events_raw: list[bytes]) -> bytes:
+    return (
+        b'{"revision":'
+        + str(revision).encode()
+        + b',"events":['
+        + b",".join(events_raw)
+        + b"]}"
+    )
+
+
 def filter_replay_events(events, client: str):
     # If every event in the window belongs to the caller itself, omit the redundant echo.
-    if not any(event["client"] != client for event in events):
+    if not any(event_client != client for _rev, event_client, _raw in events):
         return []
-    return events
+    return [raw for _rev, _cid, raw in events]
 
 
 async def create(request):
+    rooms = request.app[ROOMS]
+    if len(rooms) >= MAX_ROOMS:
+        raise web.HTTPServiceUnavailable(text="Room limit reached")
     data, _ = await read_json_body(request)
     if data.get("protocol") != 1:
         raise web.HTTPBadRequest(text="Unsupported protocol")
@@ -771,7 +961,8 @@ async def apply_durable_commit(
     raw_hash: bytes,
     raw_len: int,
     wait_secs: float = 0.0,
-) -> tuple[int, list[dict], dict | None]:
+    ack_peer: WsPeer | None = None,
+) -> tuple[int, list[bytes], bytes | None]:
     if rooms.get(room_token) is not room:
         raise web.HTTPNotFound(text="Room not found or expired")
     if type(seq) is not int or seq < 1 or type(since) is not int or since < 0:
@@ -779,7 +970,7 @@ async def apply_durable_commit(
     if since > room.revision:
         raise web.HTTPConflict(text="Revision is ahead of server")
     if (
-        (room.events and since < room.events[0]["revision"] - 1)
+        (room.events and since < room.events[0][0] - 1)
         or (not room.events and since < room.revision)
     ):
         raise web.HTTPConflict(text="History expired; save locally and rejoin")
@@ -792,12 +983,8 @@ async def apply_durable_commit(
         raise web.HTTPBadRequest(text="Conflicting operations")
 
     now = time.monotonic()
-    active_peers = room.clients.keys() | room.active_waiters | room.ws.client_ids()
-    if client not in active_peers and len(active_peers) >= MAX_PEERS:
-        prune_stale_clients(room, now)
-        active_peers = room.clients.keys() | room.active_waiters | room.ws.client_ids()
-        if len(active_peers) >= MAX_PEERS:
-            raise web.HTTPServiceUnavailable(text="Participant limit reached")
+    if not admit_peer(room, client, now):
+        raise web.HTTPServiceUnavailable(text="Participant limit reached")
 
     prev = room.clients.get(client)
     previous_seq = prev.seq if prev is not None else 0
@@ -807,12 +994,12 @@ async def apply_durable_commit(
         if (
             prev.since == since
             and prev.payload_hash == raw_hash
-            and (not room.events or prev.since >= room.events[0]["revision"] - 1)
+            and (not room.events or prev.since >= room.events[0][0] - 1)
         ):
             prev.last_seen = now
             replayed = [
-                event for event in room.events
-                if prev.since < event["revision"] <= prev.revision
+                entry for entry in room.events
+                if prev.since < entry[0] <= prev.revision
             ]
             return prev.revision, filter_replay_events(replayed, client), None
         raise web.HTTPConflict(text="Unexpected sequence")
@@ -820,7 +1007,7 @@ async def apply_durable_commit(
     if seq != previous_seq + 1:
         raise web.HTTPConflict(text="Unexpected sequence")
 
-    pending = [event for event in room.events if event["revision"] > since]
+    pending = [entry[2] for entry in room.events if entry[0] > since]
 
     # Optional long-polling when idle and caught up.
     if not upserts and not deletes and not pending and wait_secs > 0:
@@ -840,7 +1027,7 @@ async def apply_durable_commit(
         if rooms.get(room_token) is not room:
             raise web.HTTPNotFound(text="Room not found or expired")
         if (
-            (room.events and since < room.events[0]["revision"] - 1)
+            (room.events and since < room.events[0][0] - 1)
             or (not room.events and since < room.revision)
         ):
             raise web.HTTPConflict(text="History expired; save locally and rejoin")
@@ -850,35 +1037,47 @@ async def apply_durable_commit(
         now = time.monotonic()
         room.touched = now
         room.updated_at = time.time()
-        pending = [event for event in room.events if event["revision"] > since]
+        pending = [entry[2] for entry in room.events if entry[0] > since]
 
-    committed_event = None
-    seen_deletes: set[str] = set()
-    if upserts or deletes:
-        if upserts:
-            if raw_len >= GZIP_MIN_BYTES or len(upserts) >= 8:
-                upsert_raw, upsert_sizes = await asyncio.to_thread(_serialize_upserts, upserts)
-                if rooms.get(room_token) is not room:
-                    raise web.HTTPNotFound(text="Room not found or expired")
-                if since > room.revision:
-                    raise web.HTTPConflict(text="Revision is ahead of server")
-                if (
-                    (room.events and since < room.events[0]["revision"] - 1)
-                    or (not room.events and since < room.revision)
-                ):
-                    raise web.HTTPConflict(text="History expired; save locally and rejoin")
-                prev_after = room.clients.get(client)
-                if seq != (prev_after.seq if prev_after is not None else 0) + 1:
-                    raise web.HTTPConflict(text="Unexpected sequence")
-                now = time.monotonic()
-                room.touched = now
-                room.updated_at = time.time()
-                pending = [event for event in room.events if event["revision"] > since]
-            else:
-                upsert_raw, upsert_sizes = _serialize_upserts(upserts)
+    if not upserts and not deletes:
+        room.clients[client] = ClientRecord(
+            seq=seq,
+            since=since,
+            revision=room.revision,
+            payload_hash=raw_hash,
+            last_seen=now,
+        )
+        return room.revision, pending, None
+
+    if upserts:
+        if raw_len >= GZIP_MIN_BYTES or len(upserts) >= 8:
+            upsert_raw, upsert_sizes = await asyncio.to_thread(_serialize_upserts, upserts)
         else:
-            upsert_raw, upsert_sizes = {}, {}
+            upsert_raw, upsert_sizes = _serialize_upserts(upserts)
+    else:
+        upsert_raw, upsert_sizes = {}, {}
+
+    # Hold the room's durable ordering lock across revision commit, Ack(rev) enqueue,
+    # and Durable(rev) broadcast so frames are always emitted in ascending revision order
+    # and Durable(rev+1) can never overtake Ack(rev).
+    async with room.ws.durable_lock:
+        if rooms.get(room_token) is not room:
+            raise web.HTTPNotFound(text="Room not found or expired")
+        if since > room.revision:
+            raise web.HTTPConflict(text="Revision is ahead of server")
+        if (
+            (room.events and since < room.events[0][0] - 1)
+            or (not room.events and since < room.revision)
+        ):
+            raise web.HTTPConflict(text="History expired; save locally and rejoin")
+        prev_after = room.clients.get(client)
+        if seq != (prev_after.seq if prev_after is not None else 0) + 1:
+            raise web.HTTPConflict(text="Unexpected sequence")
+        now = time.monotonic()
+        pending = [entry[2] for entry in room.events if entry[0] > since]
+
         # Validate limits incrementally before committing. No await occurs during commit.
+        seen_deletes: set[str] = set()
         next_count = len(room.stroke_raw)
         next_strokes_bytes = room.strokes_bytes
         for key, new_size in upsert_sizes.items():
@@ -911,54 +1110,66 @@ async def apply_durable_commit(
             room.stroke_sizes.pop(key, None)
         room.strokes_bytes = next_strokes_bytes
         room.revision += 1
+        committed_rev = room.revision
         room.snapshot_cache_rev = -1
         room.snapshot_cache_plain = None
         room.snapshot_cache_gzip = None
         room.touched = now
         room.updated_at = time.time()
         room.dirty = True
-        committed_event = {
-            "revision": room.revision,
-            "client": client,
-            "upserts": upserts,
-            "deletes": deletes,
-        }
-        event_size = sum(upsert_sizes.values()) + sum(len(k) + 3 for k in deletes) + 96
+
+        event_bytes = _build_event_bytes(committed_rev, client, upsert_raw, deletes)
+        event_size = len(event_bytes)
         while room.events and (
             len(room.events) >= 512 or room.log_bytes + event_size > MAX_LOG_BYTES
         ):
             room.events.popleft()
             room.log_bytes -= room.event_sizes.popleft()
-        room.events.append(committed_event)
+        room.events.append((committed_rev, client, event_bytes))
         room.event_sizes.append(event_size)
         room.log_bytes += event_size
         # Only echo the sender's own commit when concurrent foreign events preceded it
         # so the client resolves same-object conflicts in exact server order.
         if pending:
-            pending.append(committed_event)
+            pending.append(event_bytes)
 
-    room.clients[client] = ClientRecord(
-        seq=seq,
-        since=since,
-        revision=room.revision,
-        payload_hash=raw_hash,
-        last_seen=now,
-    )
+        room.clients[client] = ClientRecord(
+            seq=seq,
+            since=since,
+            revision=committed_rev,
+            payload_hash=raw_hash,
+            last_seen=now,
+        )
 
-    if committed_event is not None:
         room.ws.clear_committed_strokes(client, upserts.keys(), seen_deletes)
         async with room.notify:
             room.notify.notify_all()
+
+        if ack_peer is not None and room.ws.peers_by_id.get(ack_peer.peer_id) is ack_peer:
+            ack_raw = (
+                b'{"type":"ack","seq":'
+                + str(seq).encode()
+                + b',"revision":'
+                + str(committed_rev).encode()
+                + b',"events":['
+                + b",".join(pending)
+                + b"]}"
+            )
+            await ack_peer.enqueue_encoded_json(
+                ack_raw,
+                GZIP_MIN_BYTES,
+                offload=bool(pending) or len(ack_raw) >= GZIP_MIN_BYTES,
+            )
+
         if room.ws.has_other_peers(client):
-            await room.ws.broadcast_durable(
+            await room.ws._broadcast_durable_locked(
                 exclude_client=client,
-                revision=room.revision,
-                event=committed_event,
-                dump_fn=dump_compact,
+                revision=committed_rev,
+                event_raw=event_bytes,
                 gzip_min_bytes=GZIP_MIN_BYTES,
             )
 
-    return room.revision, pending, committed_event
+    return committed_rev, pending, event_bytes
 
 
 async def exchange(request):
@@ -1001,7 +1212,8 @@ async def exchange(request):
         raw_len=len(raw),
         wait_secs=wait_secs,
     )
-    return await json_response(request, {"revision": revision, "events": pending})
+    resp_raw = _build_exchange_response_bytes(revision, pending)
+    return await raw_json_response(request, resp_raw)
 
 
 async def exchange_live(request):
@@ -1020,7 +1232,7 @@ async def exchange_live(request):
 
 async def put_blob(request):
     token = request.match_info["room"]
-    room = get_room(request)
+    room = get_room(request, touch=False)
     blob_id = request.match_info["blob"]
     if not _is_valid_blob_id(blob_id):
         raise web.HTTPBadRequest(text="Invalid blob id")
@@ -1028,58 +1240,73 @@ async def put_blob(request):
         raise web.HTTPRequestEntityTooLarge(
             max_size=MAX_BLOB_BYTES, actual_size=request.content_length
         )
-    body = bytearray()
-    chunk_size = min(64 * 1024, MAX_BLOB_BYTES + 1)
-    async for chunk in request.content.iter_chunked(chunk_size):
-        if len(body) + len(chunk) > MAX_BLOB_BYTES:
-            raise web.HTTPRequestEntityTooLarge(
-                max_size=MAX_BLOB_BYTES, actual_size=len(body) + len(chunk)
-            )
-        body.extend(chunk)
-    data = bytes(body)
-    if not data:
-        raise web.HTTPBadRequest(text="Empty blob")
-    if request.app[ROOMS].get(token) is not room:
-        raise web.HTTPNotFound(text="Room not found or expired")
-    content_type = _detect_blob_content_type(data)
-    if content_type is None:
-        raise web.HTTPBadRequest(text="Unsupported blob format")
-    if len(data) >= 64 * 1024:
-        actual_id = await asyncio.to_thread(lambda b: hashlib.sha256(b).hexdigest(), data)
+    async with request.app[BODY_SEMAPHORE]:
+        body = bytearray()
+        chunk_size = min(64 * 1024, MAX_BLOB_BYTES + 1)
+        async for chunk in request.content.iter_chunked(chunk_size):
+            if len(body) + len(chunk) > MAX_BLOB_BYTES:
+                raise web.HTTPRequestEntityTooLarge(
+                    max_size=MAX_BLOB_BYTES, actual_size=len(body) + len(chunk)
+                )
+            body.extend(chunk)
+        data = bytes(body)
+        if not data:
+            raise web.HTTPBadRequest(text="Empty blob")
         if request.app[ROOMS].get(token) is not room:
             raise web.HTTPNotFound(text="Room not found or expired")
-    else:
-        actual_id = hashlib.sha256(data).hexdigest()
-    if actual_id != blob_id:
-        raise web.HTTPBadRequest(text="Blob hash mismatch")
-    if blob_id in room.blobs:
+        try:
+            content_type = _validate_blob_image(data)
+        except _InvalidBlobError as err:
+            if err.status == 413:
+                raise web.HTTPRequestEntityTooLarge(
+                    max_size=MAX_IMAGE_PIXELS, actual_size=MAX_IMAGE_PIXELS + 1
+                )
+            raise web.HTTPBadRequest(text=err.message)
+        if len(data) >= 64 * 1024:
+            actual_id = await asyncio.to_thread(lambda b: hashlib.sha256(b).hexdigest(), data)
+            if request.app[ROOMS].get(token) is not room:
+                raise web.HTTPNotFound(text="Room not found or expired")
+        else:
+            actual_id = hashlib.sha256(data).hexdigest()
+        if actual_id != blob_id:
+            raise web.HTTPBadRequest(text="Blob hash mismatch")
+
+    state_dir = request.app[STATE_DIR]
+    async with room.blob_lock:
+        if request.app[ROOMS].get(token) is not room:
+            raise web.HTTPNotFound(text="Room not found or expired")
+        if blob_id in room.blob_meta:
+            room.touched = time.monotonic()
+            room.updated_at = time.time()
+            return await json_response(
+                request,
+                {"blob": blob_id, "size": len(data), "duplicate": True},
+                status=200,
+            )
+        if len(room.blob_meta) >= MAX_ROOM_BLOBS:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_ROOM_BLOBS, actual_size=len(room.blob_meta) + 1
+            )
+        if room.blobs_bytes + len(data) > MAX_ROOM_BLOBS_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_ROOM_BLOBS_BYTES, actual_size=room.blobs_bytes + len(data)
+            )
+        if state_dir is not None:
+            try:
+                await asyncio.to_thread(_save_blob_file, state_dir, token, blob_id, data)
+            except OSError:
+                raise web.HTTPInternalServerError(text="Failed to persist blob")
+            if request.app[ROOMS].get(token) is not room:
+                await asyncio.to_thread(_delete_room_blobs_dir, state_dir, token)
+                raise web.HTTPNotFound(text="Room not found or expired")
+            request.app[BLOB_CACHE].put((token, blob_id), data)
+        else:
+            room.blobs[blob_id] = data
+        room.blob_meta[blob_id] = (len(data), content_type)
+        room.blobs_bytes += len(data)
         room.touched = time.monotonic()
         room.updated_at = time.time()
-        return await json_response(
-            request,
-            {"blob": blob_id, "size": len(data), "duplicate": True},
-            status=200,
-        )
-    if len(room.blobs) >= MAX_ROOM_BLOBS:
-        raise web.HTTPRequestEntityTooLarge(
-            max_size=MAX_ROOM_BLOBS, actual_size=len(room.blobs) + 1
-        )
-    if room.blobs_bytes + len(data) > MAX_ROOM_BLOBS_BYTES:
-        raise web.HTTPRequestEntityTooLarge(
-            max_size=MAX_ROOM_BLOBS_BYTES, actual_size=room.blobs_bytes + len(data)
-        )
-    room.blobs[blob_id] = data
-    room.blobs_bytes += len(data)
-    room.touched = time.monotonic()
-    room.updated_at = time.time()
-    state_dir = request.app[STATE_DIR]
-    if state_dir is not None:
-        async with room.blob_lock:
-            if request.app[ROOMS].get(token) is room and blob_id in room.blobs:
-                try:
-                    await asyncio.to_thread(_save_blob_file, state_dir, token, blob_id, data)
-                except OSError:
-                    pass
+
     return await json_response(
         request,
         {"blob": blob_id, "size": len(data), "duplicate": False},
@@ -1088,32 +1315,54 @@ async def put_blob(request):
 
 
 async def head_blob(request):
-    room = get_room(request)
+    room = get_room(request, touch=False)
     blob_id = request.match_info["blob"]
     if not _is_valid_blob_id(blob_id):
         raise web.HTTPBadRequest(text="Invalid blob id")
-    data = room.blobs.get(blob_id)
-    if data is None:
+    meta = room.blob_meta.get(blob_id)
+    if meta is None:
         raise web.HTTPNotFound(text="Blob not found")
-    content_type = _detect_blob_content_type(data) or "application/octet-stream"
+    size, content_type = meta
+    room.touched = time.monotonic()
+    room.updated_at = time.time()
     return web.Response(
         status=200,
         headers={
             "Content-Type": content_type,
-            "Content-Length": str(len(data)),
+            "Content-Length": str(size),
         },
     )
 
 
 async def get_blob(request):
-    room = get_room(request)
+    token = request.match_info["room"]
+    room = get_room(request, touch=False)
     blob_id = request.match_info["blob"]
     if not _is_valid_blob_id(blob_id):
         raise web.HTTPBadRequest(text="Invalid blob id")
-    data = room.blobs.get(blob_id)
-    if data is None:
+    meta = room.blob_meta.get(blob_id)
+    if meta is None:
         raise web.HTTPNotFound(text="Blob not found")
-    content_type = _detect_blob_content_type(data) or "application/octet-stream"
+    _size, content_type = meta
+    state_dir = request.app[STATE_DIR]
+    if state_dir is None:
+        data = room.blobs.get(blob_id)
+        if data is None:
+            raise web.HTTPNotFound(text="Blob not found")
+    else:
+        cache = request.app[BLOB_CACHE]
+        data = cache.get((token, blob_id))
+        if data is None:
+            path = _room_blobs_dir(state_dir, token) / blob_id
+            try:
+                data = await asyncio.to_thread(path.read_bytes)
+            except OSError:
+                raise web.HTTPNotFound(text="Blob not found")
+            if request.app[ROOMS].get(token) is not room:
+                raise web.HTTPNotFound(text="Room not found or expired")
+            cache.put((token, blob_id), data)
+    room.touched = time.monotonic()
+    room.updated_at = time.time()
     return web.Response(body=data, status=200, content_type=content_type)
 
 
@@ -1145,6 +1394,7 @@ async def cleanup(app):
                 room.live.prune(now)
                 if now - room.touched > TTL:
                     del app[ROOMS][key]
+                    app[BLOB_CACHE].remove_room(key)
                     await room.ws.close_all(
                         code=WSCloseCode.GOING_AWAY, message=b"Room expired"
                     )
@@ -1193,6 +1443,8 @@ async def cleanup(app):
 
 ROOMS = web.AppKey("rooms", dict)
 STATE_DIR = web.AppKey("state_dir", Path | None)
+BLOB_CACHE = web.AppKey("blob_cache", _BlobLruCache)
+BODY_SEMAPHORE = web.AppKey("body_semaphore", asyncio.Semaphore)
 
 
 def make_app(state_dir: Path | str | None = None):
@@ -1200,6 +1452,8 @@ def make_app(state_dir: Path | str | None = None):
                           handler_args={'auto_decompress': False})
     app[ROOMS] = {}
     app[STATE_DIR] = Path(state_dir) if state_dir is not None else None
+    app[BLOB_CACHE] = _BlobLruCache(BLOB_CACHE_MAX_BYTES)
+    app[BODY_SEMAPHORE] = asyncio.Semaphore(_BODY_CONCURRENCY)
     app.router.add_post("/rooms", create)
     app.router.add_get("/rooms/{room}", snapshot)
     app.router.add_post("/rooms/{room}/events", exchange)

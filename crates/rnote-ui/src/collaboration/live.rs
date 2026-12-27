@@ -80,46 +80,55 @@ impl From<WsPeer> for Peer {
     }
 }
 
-pub(super) fn parse_rgba(color: &str) -> [f64; 4] {
-    if let Some(hex) = color.strip_prefix('#') {
-        let parse_byte = |s: &str| u8::from_str_radix(s, 16).ok();
-        match hex.len() {
-            6 => {
-                if let (Some(r), Some(g), Some(b)) = (
-                    parse_byte(&hex[0..2]),
-                    parse_byte(&hex[2..4]),
-                    parse_byte(&hex[4..6]),
-                ) {
-                    return [r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0];
-                }
+fn parse_hex_rgba(color: &str) -> Option<[f64; 4]> {
+    let hex = color.strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
+    let parse_byte = |s: &str| u8::from_str_radix(s, 16).ok();
+    match hex.len() {
+        6 => {
+            if let (Some(r), Some(g), Some(b)) = (
+                parse_byte(&hex[0..2]),
+                parse_byte(&hex[2..4]),
+                parse_byte(&hex[4..6]),
+            ) {
+                return Some([r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0]);
             }
-            8 => {
-                if let (Some(r), Some(g), Some(b), Some(a)) = (
-                    parse_byte(&hex[0..2]),
-                    parse_byte(&hex[2..4]),
-                    parse_byte(&hex[4..6]),
-                    parse_byte(&hex[6..8]),
-                ) {
-                    return [
-                        r as f64 / 255.0,
-                        g as f64 / 255.0,
-                        b as f64 / 255.0,
-                        a as f64 / 255.0,
-                    ];
-                }
-            }
-            3 => {
-                let nibble = |s: &str| u8::from_str_radix(s, 16).ok().map(|v| v * 17);
-                if let (Some(r), Some(g), Some(b)) = (
-                    nibble(&hex[0..1]),
-                    nibble(&hex[1..2]),
-                    nibble(&hex[2..3]),
-                ) {
-                    return [r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0];
-                }
-            }
-            _ => {}
         }
+        8 => {
+            if let (Some(r), Some(g), Some(b), Some(a)) = (
+                parse_byte(&hex[0..2]),
+                parse_byte(&hex[2..4]),
+                parse_byte(&hex[4..6]),
+                parse_byte(&hex[6..8]),
+            ) {
+                return Some([
+                    r as f64 / 255.0,
+                    g as f64 / 255.0,
+                    b as f64 / 255.0,
+                    a as f64 / 255.0,
+                ]);
+            }
+        }
+        3 => {
+            let nibble = |s: &str| u8::from_str_radix(s, 16).ok().map(|v| v * 17);
+            if let (Some(r), Some(g), Some(b)) = (
+                nibble(&hex[0..1]),
+                nibble(&hex[1..2]),
+                nibble(&hex[2..3]),
+            ) {
+                return Some([r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0]);
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+pub(super) fn parse_rgba(color: &str) -> [f64; 4] {
+    if let Some(rgba) = parse_hex_rgba(color) {
+        return rgba;
     }
     if let Ok(c) = gdk::RGBA::parse(color) {
         return [
@@ -1102,4 +1111,22 @@ fn push_laser(trail: &mut VecDeque<(Point, Instant)>, point: Point, now: Instant
         trail.pop_front();
     }
     trail.push_back((point, now));
+}
+
+#[cfg(test)]
+mod parse_rgba_tests {
+    use super::*;
+
+    #[test]
+    fn parse_rgba_rejects_non_ascii_utf8_without_panicking() {
+        assert_eq!(parse_hex_rgba("#абв"), None);
+        assert_eq!(parse_hex_rgba("#й"), None);
+        assert_eq!(parse_rgba("#абв"), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(parse_rgba("#й"), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(parse_hex_rgba("#fff"), Some([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(
+            parse_hex_rgba("#112233"),
+            Some([0x11 as f64 / 255.0, 0x22 as f64 / 255.0, 0x33 as f64 / 255.0, 1.0])
+        );
+    }
 }

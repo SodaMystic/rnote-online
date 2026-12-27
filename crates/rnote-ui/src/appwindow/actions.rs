@@ -635,6 +635,10 @@ impl RnAppWindow {
                 let Some(canvas) = appwindow.active_tab_canvas() else {
                     return;
                 };
+                if canvas.is_online() {
+                    crate::collaboration::undo(&canvas, &appwindow);
+                    return;
+                }
                 let widget_flags = canvas.engine_mut().undo(Instant::now());
                 appwindow.handle_widget_flags(widget_flags, &canvas);
             }
@@ -648,6 +652,10 @@ impl RnAppWindow {
                 let Some(canvas) = appwindow.active_tab_canvas() else {
                     return;
                 };
+                if canvas.is_online() {
+                    crate::collaboration::redo(&canvas, &appwindow);
+                    return;
+                }
                 let widget_flags = canvas.engine_mut().redo(Instant::now());
                 appwindow.handle_widget_flags(widget_flags, &canvas);
             }

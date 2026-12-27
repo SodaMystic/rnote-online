@@ -17,8 +17,7 @@ use image::{
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher},
-    hash::{Hash, Hasher},
+    collections::{BTreeMap, HashMap},
     io::{Cursor, Read},
     sync::{Arc, Mutex},
     time::Duration,
@@ -28,9 +27,11 @@ pub(crate) const MAX_STATE_BYTES: usize = 24 * 1024 * 1024;
 pub(crate) const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_WIRE_DIM_PX: u32 = 2048;
 
-const MAX_DECODE_DIM_PX: u32 = 16_384;
-const MAX_DECODE_RGBA_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DECODE_DIM_PX: u32 = 8_192;
+const MAX_DECODE_RGBA_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BYTES_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RAW_TO_META_ENTRIES: usize = 512;
+const MAX_UPLOADED_ENTRIES: usize = 2048;
 const JPEG_QUALITY: u8 = 85;
 const PNG_MAGIC: &[u8; 8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const JPEG_MAGIC: &[u8; 3] = &[0xFF, 0xD8, 0xFF];
@@ -98,6 +99,34 @@ pub(crate) struct PrepareResult {
     pub(crate) blobs_unsupported: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RawMetaKey {
+    raw_sha256: [u8; 32],
+    pixel_width: u32,
+    pixel_height: u32,
+    is_bgra: bool,
+}
+
+impl RawMetaKey {
+    fn new(raw_b64: &str, pixel_width: u32, pixel_height: u32, is_bgra: bool) -> Self {
+        let digest = Sha256::digest(raw_b64.as_bytes());
+        let mut raw_sha256 = [0u8; 32];
+        raw_sha256.copy_from_slice(&digest);
+        Self {
+            raw_sha256,
+            pixel_width,
+            pixel_height,
+            is_bgra,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CachedBlobMeta {
+    meta: BlobMeta,
+    last_used: u64,
+}
+
 #[derive(Debug)]
 struct CachedBlobBytes {
     bytes: Arc<Vec<u8>>,
@@ -106,11 +135,11 @@ struct CachedBlobBytes {
 
 #[derive(Debug, Default)]
 struct BlobStoreInner {
-    uploaded: HashSet<String>,
+    uploaded: HashMap<String, u64>,
     bytes_cache: HashMap<String, CachedBlobBytes>,
     bytes_cache_total: usize,
     bytes_cache_clock: u64,
-    raw_to_meta: HashMap<u64, BlobMeta>,
+    raw_to_meta: HashMap<RawMetaKey, CachedBlobMeta>,
     blobs_unsupported: bool,
 }
 
@@ -118,6 +147,71 @@ impl BlobStoreInner {
     fn next_clock(&mut self) -> u64 {
         self.bytes_cache_clock = self.bytes_cache_clock.wrapping_add(1);
         self.bytes_cache_clock
+    }
+
+    fn is_uploaded(&mut self, sha256: &str) -> bool {
+        let tick = self.next_clock();
+        if let Some(last_used) = self.uploaded.get_mut(sha256) {
+            *last_used = tick;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mark_uploaded_with_limit(&mut self, sha256: String, max_entries: usize) {
+        if max_entries == 0 {
+            return;
+        }
+        if !self.uploaded.contains_key(&sha256) {
+            while self.uploaded.len() >= max_entries {
+                let Some(oldest_key) = self
+                    .uploaded
+                    .iter()
+                    .min_by_key(|(_, last_used)| **last_used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.uploaded.remove(&oldest_key);
+            }
+        }
+        let tick = self.next_clock();
+        self.uploaded.insert(sha256, tick);
+    }
+
+    fn insert_raw_meta_with_limit(
+        &mut self,
+        key: RawMetaKey,
+        meta: BlobMeta,
+        max_entries: usize,
+    ) {
+        if max_entries == 0 {
+            return;
+        }
+        if !self.raw_to_meta.contains_key(&key) {
+            while self.raw_to_meta.len() >= max_entries {
+                let Some(oldest_key) = self
+                    .raw_to_meta
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                self.raw_to_meta.remove(&oldest_key);
+            }
+        }
+        let last_used = self.next_clock();
+        self.raw_to_meta
+            .insert(key, CachedBlobMeta { meta, last_used });
+    }
+
+    fn get_raw_meta(&mut self, key: &RawMetaKey) -> Option<BlobMeta> {
+        let tick = self.next_clock();
+        let entry = self.raw_to_meta.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.meta.clone())
     }
 
     fn insert_bytes(&mut self, sha256: String, bytes: Arc<Vec<u8>>) {
@@ -170,16 +264,14 @@ impl BlobStore {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .uploaded
-            .contains(sha256)
+            .is_uploaded(sha256)
     }
 
     fn mark_uploaded(&self, sha256: &str) {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .uploaded
-            .insert(sha256.to_owned());
+            .mark_uploaded_with_limit(sha256.to_owned(), MAX_UPLOADED_ENTRIES);
     }
 
     fn get_bytes(&self, sha256: &str) -> Option<Arc<Vec<u8>>> {
@@ -196,21 +288,18 @@ impl BlobStore {
             .insert_bytes(sha256, bytes);
     }
 
-    fn get_raw_meta(&self, raw_hash: u64) -> Option<BlobMeta> {
+    fn get_raw_meta(&self, key: &RawMetaKey) -> Option<BlobMeta> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .raw_to_meta
-            .get(&raw_hash)
-            .cloned()
+            .get_raw_meta(key)
     }
 
-    fn put_raw_meta(&self, raw_hash: u64, meta: BlobMeta) {
+    fn put_raw_meta(&self, key: RawMetaKey, meta: BlobMeta) {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .raw_to_meta
-            .insert(raw_hash, meta);
+            .insert_raw_meta_with_limit(key, meta, MAX_RAW_TO_META_ENTRIES);
     }
 
     pub(crate) fn is_blobs_unsupported(&self) -> bool {
@@ -272,12 +361,6 @@ fn image_object_mut(value: &mut Value) -> Option<&mut Map<String, Value>> {
         .and_then(|s| s.get_mut("bitmapimage"))
         .and_then(|b| b.get_mut("image"))
         .and_then(Value::as_object_mut)
-}
-
-fn hash_raw_data(raw_b64: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    raw_b64.hash(&mut hasher);
-    hasher.finish()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -699,21 +782,16 @@ fn rewrite_image_as_blob(img: &mut Map<String, Value>, meta: &BlobMeta) {
     );
 }
 
-fn encode_and_cache_bitmap_value(
+fn encode_raw_bitmap_value(
     value: &Value,
     store: &BlobStore,
+    bypass_raw_meta_cache: bool,
 ) -> Result<(BlobMeta, Option<Arc<Vec<u8>>>)> {
     let img = image_object_ref(value).context("stroke is not a bitmapimage")?;
     let raw_b64 = img
         .get("data")
         .and_then(Value::as_str)
         .context("bitmapimage missing data string")?;
-    let raw_hash = hash_raw_data(raw_b64);
-    if let Some(meta) = store.get_raw_meta(raw_hash) {
-        let cached_bytes = store.get_bytes(&meta.sha256);
-        return Ok((meta, cached_bytes));
-    }
-
     let width = img
         .get("pixel_width")
         .and_then(Value::as_u64)
@@ -728,6 +806,14 @@ fn encode_and_cache_bitmap_value(
         img.get("memory_format").and_then(Value::as_str),
         Some(PREMUL_BGRA_FORMAT)
     );
+    let raw_key = RawMetaKey::new(raw_b64, width, height, bgra);
+    if !bypass_raw_meta_cache {
+        if let Some(meta) = store.get_raw_meta(&raw_key) {
+            let cached_bytes = store.get_bytes(&meta.sha256);
+            return Ok((meta, cached_bytes));
+        }
+    }
+
     let raw_bytes = BASE64_STANDARD
         .decode(raw_b64)
         .context("bitmapimage invalid base64 data")?;
@@ -740,9 +826,16 @@ fn encode_and_cache_bitmap_value(
         pixel_height: encoded.pixel_height,
     };
     let bytes = Arc::new(encoded.bytes);
-    store.put_raw_meta(raw_hash, meta.clone());
+    store.put_raw_meta(raw_key, meta.clone());
     store.put_bytes(meta.sha256.clone(), bytes.clone());
     Ok((meta, Some(bytes)))
+}
+
+fn encode_and_cache_bitmap_value(
+    value: &Value,
+    store: &BlobStore,
+) -> Result<(BlobMeta, Option<Arc<Vec<u8>>>)> {
+    encode_raw_bitmap_value(value, store, false)
 }
 
 /// Convert inline `bitmapimage` strokes into content-addressed blob references off the UI thread.
@@ -771,7 +864,7 @@ pub(crate) async fn prepare_outgoing_upserts(
                 out.insert(id, value);
                 continue;
             }
-            let (meta, cached_bytes) = match encode_and_cache_bitmap_value(&value, &store) {
+            let (mut meta, cached_bytes) = match encode_and_cache_bitmap_value(&value, &store) {
                 Ok(res) => res,
                 Err(err) => {
                     tracing::warn!(%id, error = %err, "Failed to encode bitmapimage for network; skipping stroke");
@@ -785,22 +878,29 @@ pub(crate) async fn prepare_outgoing_upserts(
                     Some(b) => b,
                     None => {
                         // Cache was evicted after raw_to_meta hit; re-encode from original raw value.
-                        let img = image_object_ref(&value).unwrap();
-                        let raw_b64 = img.get("data").and_then(Value::as_str).unwrap();
-                        let raw_hash = hash_raw_data(raw_b64);
-                        let width = img.get("pixel_width").and_then(Value::as_u64).unwrap_or(0) as u32;
-                        let height = img.get("pixel_height").and_then(Value::as_u64).unwrap_or(0) as u32;
-                        let bgra = matches!(
-                            img.get("memory_format").and_then(Value::as_str),
-                            Some(PREMUL_BGRA_FORMAT)
-                        );
-                        let raw_bytes = BASE64_STANDARD.decode(raw_b64).context("invalid base64")?;
-                        let encoded = encode_image_for_network(&raw_bytes, width, height, bgra)?;
-                        drop(raw_bytes);
-                        let arc = Arc::new(encoded.bytes);
-                        store.put_raw_meta(raw_hash, meta.clone());
-                        store.put_bytes(meta.sha256.clone(), arc.clone());
-                        arc
+                        match encode_raw_bitmap_value(&value, &store, true) {
+                            Ok((reencoded_meta, Some(arc))) => {
+                                meta = reencoded_meta;
+                                arc
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    %id,
+                                    error = %err,
+                                    "Failed to re-encode evicted bitmapimage for network; skipping stroke"
+                                );
+                                skipped_too_large.push(id);
+                                continue;
+                            }
+                            Ok((_, None)) => {
+                                tracing::warn!(
+                                    %id,
+                                    "Re-encoded evicted bitmapimage unexpectedly lacked bytes; skipping stroke"
+                                );
+                                skipped_too_large.push(id);
+                                continue;
+                            }
+                        }
                     }
                 };
                 if bytes.len() > MAX_BLOB_BYTES {
@@ -1093,8 +1193,8 @@ mod tests {
 
         // Move image to x = 420.0; same raw pixels should hit raw_to_meta cache.
         let mut stroke2 = bitmap_stroke_json(&raw_b64, 128, 128, 420.0);
-        let raw_hash = hash_raw_data(&raw_b64);
-        assert!(store.get_raw_meta(raw_hash).is_some());
+        let raw_key = RawMetaKey::new(&raw_b64, 128, 128, false);
+        assert!(store.get_raw_meta(&raw_key).is_some());
         let (meta2, _) = encode_and_cache_bitmap_value(&stroke2, &store).unwrap();
         assert_eq!(meta1.sha256, meta2.sha256);
         rewrite_image_as_blob(image_object_mut(&mut stroke2).unwrap(), &meta2);
@@ -1166,7 +1266,7 @@ mod tests {
         let store = BlobStore::default();
         let raw = solid_rgba(16, 16, 12, 34, 56, 255);
         let raw_b64 = BASE64_STANDARD.encode(&raw);
-        let raw_hash = hash_raw_data(&raw_b64);
+        let raw_key = RawMetaKey::new(&raw_b64, 16, 16, false);
 
         let stroke = bitmap_stroke_json(&raw_b64, 16, 16, 0.0);
         let (meta1, _) = encode_and_cache_bitmap_value(&stroke, &store).unwrap();
@@ -1175,7 +1275,93 @@ mod tests {
         // Encoding again after mark_uploaded must keep raw_to_meta populated.
         let (meta2, _) = encode_and_cache_bitmap_value(&stroke, &store).unwrap();
         assert_eq!(meta1.sha256, meta2.sha256);
-        assert!(store.get_raw_meta(raw_hash).is_some());
+        assert!(store.get_raw_meta(&raw_key).is_some());
+    }
+
+    #[test]
+    fn raw_to_meta_key_distinguishes_dimensions_and_pixel_format() {
+        let store = BlobStore::default();
+        // 4 pixels = 16 bytes -> valid as both 4x1 and 2x2, and both RGBA and BGRA.
+        let raw = vec![220, 100, 20, 255, 220, 100, 20, 255, 220, 100, 20, 255, 220, 100, 20, 255];
+        let raw_b64 = BASE64_STANDARD.encode(&raw);
+
+        let stroke_4x1_rgba = bitmap_stroke_json(&raw_b64, 4, 1, 0.0);
+        let stroke_2x2_rgba = bitmap_stroke_json(&raw_b64, 2, 2, 0.0);
+        let mut stroke_4x1_bgra = bitmap_stroke_json(&raw_b64, 4, 1, 0.0);
+        image_object_mut(&mut stroke_4x1_bgra).unwrap().insert(
+            "memory_format".to_owned(),
+            Value::String(PREMUL_BGRA_FORMAT.to_owned()),
+        );
+
+        let (m_4x1, _) = encode_and_cache_bitmap_value(&stroke_4x1_rgba, &store).unwrap();
+        let (m_2x2, _) = encode_and_cache_bitmap_value(&stroke_2x2_rgba, &store).unwrap();
+        let (m_bgra, _) = encode_and_cache_bitmap_value(&stroke_4x1_bgra, &store).unwrap();
+
+        assert_eq!((m_4x1.pixel_width, m_4x1.pixel_height), (4, 1));
+        assert_eq!((m_2x2.pixel_width, m_2x2.pixel_height), (2, 2));
+        assert_ne!(m_4x1.sha256, m_2x2.sha256);
+        assert_ne!(m_4x1.sha256, m_bgra.sha256);
+    }
+
+    #[test]
+    fn raw_to_meta_and_uploaded_caches_evict_lru_entries() {
+        assert_eq!(MAX_RAW_TO_META_ENTRIES, 512);
+        assert_eq!(MAX_UPLOADED_ENTRIES, 2048);
+
+        let mut inner = BlobStoreInner::default();
+        let meta = |s: &str| BlobMeta {
+            sha256: s.to_owned(),
+            format: BlobFormat::Jpeg,
+            pixel_width: 1,
+            pixel_height: 1,
+        };
+        let k1 = RawMetaKey::new("img1", 1, 1, false);
+        let k2 = RawMetaKey::new("img2", 1, 1, false);
+        let k3 = RawMetaKey::new("img3", 1, 1, false);
+        inner.insert_raw_meta_with_limit(k1, meta("m1"), 2);
+        inner.insert_raw_meta_with_limit(k2, meta("m2"), 2);
+        assert!(inner.get_raw_meta(&k1).is_some());
+        inner.insert_raw_meta_with_limit(k3, meta("m3"), 2);
+        assert!(inner.get_raw_meta(&k1).is_some());
+        assert!(inner.get_raw_meta(&k2).is_none());
+        assert!(inner.get_raw_meta(&k3).is_some());
+
+        inner.mark_uploaded_with_limit("u1".to_owned(), 2);
+        inner.mark_uploaded_with_limit("u2".to_owned(), 2);
+        assert!(inner.is_uploaded("u1"));
+        inner.mark_uploaded_with_limit("u3".to_owned(), 2);
+        assert!(inner.is_uploaded("u1"));
+        assert!(!inner.is_uploaded("u2"));
+        assert!(inner.is_uploaded("u3"));
+    }
+
+    #[test]
+    fn decode_bomb_limits_reject_oversized_png_headers() {
+        assert_eq!(MAX_DECODE_DIM_PX, 8_192);
+        assert_eq!(MAX_DECODE_RGBA_BYTES, 64 * 1024 * 1024);
+
+        let make_png_header = |width: u32, height: u32| {
+            let mut png = Vec::new();
+            png.extend_from_slice(PNG_MAGIC);
+            // IHDR length = 13
+            png.extend_from_slice(&13u32.to_be_bytes());
+            let mut ihdr = Vec::with_capacity(17);
+            ihdr.extend_from_slice(b"IHDR");
+            ihdr.extend_from_slice(&width.to_be_bytes());
+            ihdr.extend_from_slice(&height.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+            png.extend_from_slice(&ihdr);
+            // Fake CRC (dimension reader may fail before or on CRC; either way decode must reject)
+            png.extend_from_slice(&0u32.to_be_bytes());
+            png
+        };
+
+        let too_wide = make_png_header(MAX_DECODE_DIM_PX + 1, 1);
+        assert!(decode_blob_to_premul_rgba(&too_wide, &sha256_hex(&too_wide)).is_err());
+
+        // 4097 * 4097 * 4 = 67_141_636 bytes > 64 MiB
+        let too_many_bytes = make_png_header(4097, 4097);
+        assert!(decode_blob_to_premul_rgba(&too_many_bytes, &sha256_hex(&too_many_bytes)).is_err());
     }
 
     #[test]

@@ -47,14 +47,87 @@ fn point_to_line_seg_dist_sq(p: Vector2, a: Vector2, b: Vector2) -> f64 {
     dx * dx + dy * dy
 }
 
+const MAX_FLATTEN_STEPS: usize = 1024;
+
+fn finite_vec(v: Vector2) -> bool {
+    v.x.is_finite() && v.y.is_finite()
+}
+
+fn curve_flatten_tolerance(points: &[Vector2], radius: f64) -> Option<f64> {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in points {
+        if !finite_vec(*p) {
+            return None;
+        }
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    let span = (max_x - min_x).max(max_y - min_y);
+    if !span.is_finite() {
+        return None;
+    }
+    Some(((span / 128.0).max(radius * 0.1)).max(0.5))
+}
+
+fn circle_intersects_flattened(
+    center: Vector2,
+    r_sq: f64,
+    start: Vector2,
+    tolerance: f64,
+    els: impl IntoIterator<Item = kurbo::PathEl>,
+) -> bool {
+    let mut hit = false;
+    let mut steps = 0usize;
+    let mut prev = start;
+    kurbo::flatten(els, tolerance, |el| {
+        if hit || steps >= MAX_FLATTEN_STEPS {
+            return;
+        }
+        match el {
+            kurbo::PathEl::MoveTo(p) => prev = Vector2::new(p.x, p.y),
+            kurbo::PathEl::LineTo(p) => {
+                steps += 1;
+                let next = Vector2::new(p.x, p.y);
+                if finite_vec(prev)
+                    && finite_vec(next)
+                    && point_to_line_seg_dist_sq(center, prev, next) <= r_sq
+                {
+                    hit = true;
+                }
+                prev = next;
+            }
+            _ => {}
+        }
+    });
+    hit
+}
+
 fn circle_intersects_segment(center: Vector2, radius: f64, start: Vector2, seg: &Segment) -> bool {
+    if !finite_vec(center) || !radius.is_finite() || radius < 0.0 || !finite_vec(start) {
+        return false;
+    }
     let r_sq = radius * radius;
+    if !r_sq.is_finite() {
+        return false;
+    }
     match seg {
-        Segment::LineTo { end } => point_to_line_seg_dist_sq(center, start, end.pos) <= r_sq,
+        Segment::LineTo { end } => {
+            finite_vec(end.pos) && point_to_line_seg_dist_sq(center, start, end.pos) <= r_sq
+        }
         Segment::QuadBezTo { cp, end } => {
-            let mut hit = false;
-            let mut prev = start;
-            kurbo::flatten(
+            let Some(tolerance) = curve_flatten_tolerance(&[start, *cp, end.pos], radius) else {
+                return false;
+            };
+            circle_intersects_flattened(
+                center,
+                r_sq,
+                start,
+                tolerance,
                 [
                     kurbo::PathEl::MoveTo(kurbo::Point::new(start.x, start.y)),
                     kurbo::PathEl::QuadTo(
@@ -62,30 +135,18 @@ fn circle_intersects_segment(center: Vector2, radius: f64, start: Vector2, seg: 
                         kurbo::Point::new(end.pos.x, end.pos.y),
                     ),
                 ],
-                0.5,
-                |el| {
-                    if hit {
-                        return;
-                    }
-                    match el {
-                        kurbo::PathEl::MoveTo(p) => prev = Vector2::new(p.x, p.y),
-                        kurbo::PathEl::LineTo(p) => {
-                            let next = Vector2::new(p.x, p.y);
-                            if point_to_line_seg_dist_sq(center, prev, next) <= r_sq {
-                                hit = true;
-                            }
-                            prev = next;
-                        }
-                        _ => {}
-                    }
-                },
-            );
-            hit
+            )
         }
         Segment::CubBezTo { cp1, cp2, end } => {
-            let mut hit = false;
-            let mut prev = start;
-            kurbo::flatten(
+            let Some(tolerance) = curve_flatten_tolerance(&[start, *cp1, *cp2, end.pos], radius)
+            else {
+                return false;
+            };
+            circle_intersects_flattened(
+                center,
+                r_sq,
+                start,
+                tolerance,
                 [
                     kurbo::PathEl::MoveTo(kurbo::Point::new(start.x, start.y)),
                     kurbo::PathEl::CurveTo(
@@ -94,25 +155,7 @@ fn circle_intersects_segment(center: Vector2, radius: f64, start: Vector2, seg: 
                         kurbo::Point::new(end.pos.x, end.pos.y),
                     ),
                 ],
-                0.5,
-                |el| {
-                    if hit {
-                        return;
-                    }
-                    match el {
-                        kurbo::PathEl::MoveTo(p) => prev = Vector2::new(p.x, p.y),
-                        kurbo::PathEl::LineTo(p) => {
-                            let next = Vector2::new(p.x, p.y);
-                            if point_to_line_seg_dist_sq(center, prev, next) <= r_sq {
-                                hit = true;
-                            }
-                            prev = next;
-                        }
-                        _ => {}
-                    }
-                },
-            );
-            hit
+            )
         }
     }
 }
@@ -455,5 +498,38 @@ mod tests {
         assert_eq!(store.trashed(corner_key), Some(false));
         assert!(modified.contains(&inside_key));
         assert_eq!(store.trashed(inside_key), Some(false));
+    }
+
+    #[test]
+    fn circle_intersects_huge_span_bezier_terminates_quickly() {
+        let center = Vector2::new(0.0, 0.0);
+        let radius = 10.0;
+        let start = Vector2::new(0.0, 100.0);
+        let quad = Segment::QuadBezTo {
+            cp: Vector2::new(5e8, 1e9),
+            end: Element::new(Vector2::new(1e9, 100.0), 0.5),
+        };
+        let cubic = Segment::CubBezTo {
+            cp1: Vector2::new(2.5e8, 1e9),
+            cp2: Vector2::new(7.5e8, -1e9),
+            end: Element::new(Vector2::new(1e9, 100.0), 0.5),
+        };
+
+        let t0 = std::time::Instant::now();
+        assert!(!circle_intersects_segment(center, radius, start, &quad));
+        assert!(!circle_intersects_segment(center, radius, start, &cubic));
+
+        let nan_quad = Segment::QuadBezTo {
+            cp: Vector2::new(f64::NAN, 0.0),
+            end: Element::new(Vector2::new(10.0, 0.0), 0.5),
+        };
+        assert!(!circle_intersects_segment(center, radius, start, &nan_quad));
+        assert!(!circle_intersects_segment(
+            Vector2::new(f64::INFINITY, 0.0),
+            radius,
+            start,
+            &quad,
+        ));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
     }
 }
