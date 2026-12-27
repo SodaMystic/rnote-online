@@ -75,6 +75,7 @@
 ### Интерфейс (`crates/rnote-ui/`)
 - [crates/rnote-ui/src/collaboration.rs](files/crates/rnote-ui/src/collaboration.rs.md) — онлайн-клиент GTK, единый WS-координатор с HTTP-fallback (Вариант B), безопасная обработка обрывов (C2), интеграция Blob API и нефатального `413` (H4); остались H1, H3, чанкинг H6, M5–M8, Low.
 - [crates/rnote-ui/src/collaboration/blobs.rs](files/crates/rnote-ui/src/collaboration/blobs.rs.md) — content-addressed Blob API: сжатие PNG/JPEG (`<= 2048 px`), SHA-256 проверка, кэш `BlobStore` и pre-flight проверка размера (Вариант 2 / H4).
+- [crates/rnote-ui/src/collaboration/compact.rs](files/crates/rnote-ui/src/collaboration/compact.rs.md) — компактное без потерь кодирование `brushstroke` (`lineto_d1000`, ~6.3× меньше на сети).
 - [crates/rnote-ui/src/collaboration/ws_proto.rs](files/crates/rnote-ui/src/collaboration/ws_proto.rs.md) — бинарный 5B-дельта-кодек `0x01–0x09`, zero-drift `DeltaEncoder`, gzip `0x10`/`0x11` (Вариант B).
 - [crates/rnote-ui/src/collaboration/ws_client.rs](files/crates/rnote-ui/src/collaboration/ws_client.rs.md) — полнодуплексный async WS-воркер на `async-tungstenite` + `smol` + `rustls` (Вариант B).
 - [crates/rnote-ui/src/collaboration/live.rs](files/crates/rnote-ui/src/collaboration/live.rs.md) — клиентский live-модуль (16 мс WS-батчинг + HTTP-fallback) и список участников.
@@ -86,7 +87,8 @@
 - [crates/rnote-ui/src/canvas/input.rs](files/crates/rnote-ui/src/canvas/input.rs.md) — обработка ввода на холсте (остался M6).
 - [crates/rnote-ui/src/canvas/mod.rs](files/crates/rnote-ui/src/canvas/mod.rs.md) — виджет `RnCanvas`, тик и снапшот.
 - [crates/rnote-ui/src/canvaswrapper.rs](files/crates/rnote-ui/src/canvaswrapper.rs.md) — панорамирование, зум и жесты (восстановлен hover-pan верхней кнопкой стилуса).
-- [crates/rnote-ui/src/localsettings.rs](files/crates/rnote-ui/src/localsettings.rs.md) — локальное JSON-хранилище настроек (`~/.config/rnote-online/settings.json`, fallback без GSettings + запоминание адреса сервера).
+- [crates/rnote-ui/src/localsettings.rs](files/crates/rnote-ui/src/localsettings.rs.md) — локальное JSON-хранилище настроек (`~/.config/rnote-online/settings.json`, fallback без GSettings + запоминание адреса сервера, никнейма, цвета курсора и миникарты).
+- [crates/rnote-ui/src/minimap.rs](files/crates/rnote-ui/src/minimap.rs.md) — интерактивная миникарта: растровые кляксы, курсоры участников, масштабирование и перемещение с привязкой к углам.
 - [crates/rnote-ui/src/app/mod.rs](files/crates/rnote-ui/src/app/mod.rs.md) — `RnApp` и проверка совместимости системной схемы GSettings (`has_key` fallback на локальные JSON-настройки).
 - [crates/rnote-ui/src/appwindow/mod.rs](files/crates/rnote-ui/src/appwindow/mod.rs.md) — главное окно, вкладки и заголовок онлайн-комнаты.
 

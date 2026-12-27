@@ -11,7 +11,7 @@
 - **`Highlighter` включает `push_blend(Multiply)`** через offscreen framebuffer на весь холст на каждый кадр, если в viewport попал хотя бы один штрих маркера.
 
 ## История изменений
-- *2026-12-26:* Зафиксировано исходное состояние файла в `dev` (`ffe21d80`).
+- *2026-12-27 (Единый режим `Over` для маркера):* Убран `BlendMode::Multiply` и `should_multiply_highlighter`. Все слои рисуются в естественном порядке `chrono_comp` (`Document -> Image -> Highlighter -> UserLayer`) в режиме `Over`; старые непрозрачные маркеры (`a >= 0.99`) получают `push_opacity(0.45)`, новые используют выбранный `stroke_color.a`.
 
 ## Что осталось исправить
 - [ ] (Архитектурный этап) Внедрить композитный тайловый кэш (composited tile cache) для плавного zoom-out на 10 000+ штрихов.

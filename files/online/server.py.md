@@ -47,6 +47,8 @@
 - *2026-12-26 (C4):* Усилена защита от zip-bomb: `getall("Content-Encoding")`, потоковое чтение тела в `read_json_body`, шаг распаковки 256 KiB и проверка `dec.eof` до `dec.flush()` в `decompress_gzip_limited`.
 - *2026-12-26 (Вариант B):* Подключён `GET /rooms/{room}/ws`, выделен общий `apply_durable_commit(...)` с взаимной доставкой HTTP ↔ WS и предсжатым fan-out, закрытие WS-сокетов в `cleanup`.
 - *2026-12-27 (Вариант 2 / H4):* Реализован Content-Addressed Blob API (`PUT`/`HEAD`/`GET /rooms/{room}/blobs/{sha256}`) с лимитами 16/128 MiB, дедупликацией, сохранением на диск в `{token}.blobs/` и очисткой при истечении комнаты; 10 тестов в `online/test_blobs.py`.
+- *2026-12-27 (Компактные `brushstroke` — Вариант 2):* В `validate_strokes` добавлена строгая валидация `brushstroke.path.lineto_d1000` (запрет сосуществования с `segments`, `3 <= len <= 300_000`, кратность 3, только `int` без `bool`, диапазон `±2e12`). Добавлен тест `test_validate_strokes_compact_brushstroke_lineto_d1000`.
+- *2026-12-27 (Название комнаты):* Добавлены `MAX_ROOM_NAME_LEN = 80`, `sanitize_room_name` и поле `Room.name` (сохраняется на диск и возвращается в `POST /rooms` и `GET /rooms/{room}`). Добавлен тест `test_room_name_sanitization_snapshot_and_persistence`.
 
 ## Что осталось исправить
 - [ ] **H5:** Перевести `room.events` на предсериализованные байты + кэширование fan-out ответов; добавить rate-limit на `POST /rooms`; оптимизировать autosave.
