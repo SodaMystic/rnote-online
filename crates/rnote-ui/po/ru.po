@@ -1211,10 +1211,22 @@ msgid "Block Pinch to _Zoom"
 msgstr "Блокировать щипок пальцами для масштабирования"
 
 #: crates/rnote-ui/data/ui/canvasmenu.ui:51
+msgid "Show _Minimap"
+msgstr "Показать _миникарту"
+
+#: crates/rnote-ui/src/minimap.rs
+msgid "Minimap"
+msgstr "Миникарта"
+
+#: crates/rnote-ui/src/minimap.rs
+msgid "Click to move the view, or pan by dragging or pressing the arrow keys."
+msgstr "Щёлкните по миникарте для перехода или сдвиньте вид перетаскиванием либо клавишами со стрелками."
+
+#: crates/rnote-ui/data/ui/canvasmenu.ui:56
 msgid "_Return to Origin Page"
 msgstr "Вернуться на холсте на изначальную страницу"
 
-#: crates/rnote-ui/data/ui/canvasmenu.ui:55
+#: crates/rnote-ui/data/ui/canvasmenu.ui:60
 msgid "C_lear Document"
 msgstr "О_чистить документ"
 

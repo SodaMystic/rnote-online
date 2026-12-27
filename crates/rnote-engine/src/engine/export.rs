@@ -388,6 +388,13 @@ impl Engine {
             .with_bounds(bounds)
     }
 
+    /// Capture all non-trashed strokes for the minimap, independently of the camera.
+    #[cfg(feature = "ui")]
+    pub fn extract_minimap_content(&self) -> StrokeContent {
+        self.store
+            .fetch_stroke_content(&self.store.stroke_keys_as_rendered())
+    }
+
     /// Export the entire engine state as Json string.
     ///
     /// Only intended to be used for debugging.

@@ -1,6 +1,7 @@
 // Imports
 use crate::RnPensSideBar;
 use crate::canvaswrapper::RnCanvasWrapper;
+use crate::minimap::RnMinimap;
 use crate::{RnAppWindow, RnColorPicker, RnPenPicker, dialogs};
 use core::time::Duration;
 use gtk4::{
@@ -23,6 +24,8 @@ mod imp {
 
         #[template_child]
         pub(crate) toolbar_overlay: TemplateChild<Overlay>,
+        #[template_child]
+        pub(crate) minimap: TemplateChild<RnMinimap>,
         #[template_child]
         pub(crate) toast_overlay: TemplateChild<adw::ToastOverlay>,
         #[template_child]
@@ -106,6 +109,10 @@ impl RnOverlays {
 
     pub(crate) fn penpicker(&self) -> RnPenPicker {
         self.imp().penpicker.get()
+    }
+
+    pub(crate) fn minimap(&self) -> RnMinimap {
+        self.imp().minimap.get()
     }
 
     pub(crate) fn colorpicker(&self) -> RnColorPicker {
@@ -235,16 +242,14 @@ impl RnOverlays {
             #[weak]
             appwindow,
             move |_| {
-                let Some(active_tab_page) = appwindow.active_tab_page() else {
+                let canvas = appwindow.active_tab_canvas();
+                appwindow.overlays().minimap().set_canvas(canvas.as_ref());
+                let Some(canvas) = canvas else {
                     return;
                 };
-                let active_canvaswrapper = active_tab_page
-                    .child()
-                    .downcast::<RnCanvasWrapper>()
-                    .unwrap();
                 appwindow.tabs_set_unselected_inactive();
-                let widget_flags = active_canvaswrapper.canvas().engine_mut().set_active(true);
-                appwindow.handle_widget_flags(widget_flags, &active_canvaswrapper.canvas());
+                let widget_flags = canvas.engine_mut().set_active(true);
+                appwindow.handle_widget_flags(widget_flags, &canvas);
                 appwindow.refresh_ui();
             }
         ));

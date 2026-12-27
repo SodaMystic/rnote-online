@@ -1,4 +1,5 @@
 // Imports
+use crate::RnAppWindow;
 use crate::canvas::RnCanvas;
 use gtk4::{
     LayoutManager, Orientation, SizeRequestMode, Widget, glib, prelude::*, subclass::prelude::*,
@@ -63,7 +64,10 @@ mod imp {
             let canvas = widget.downcast_ref::<RnCanvas>().unwrap();
 
             let new_size = Vector2::new(width as f64, height as f64);
-            let offset = canvas.engine_ref().camera.offset();
+            let (old_size, offset) = {
+                let engine = canvas.engine_ref();
+                (engine.camera.size(), engine.camera.offset())
+            };
 
             // Configure adjustments using new size
             let (surface_mins, surface_maxs) = canvas.engine_ref().camera_surface_mins_maxs();
@@ -80,6 +84,12 @@ mod imp {
             // Calculate new viewport from the updated camera state
             let old_viewport = self.old_viewport.get();
             let new_viewport = canvas.engine_ref().camera.viewport();
+            if old_size != new_size
+                && let Some(window) = canvas.root().and_downcast::<RnAppWindow>()
+                && window.active_tab_canvas().as_ref() == Some(canvas)
+            {
+                window.overlays().minimap().queue_draw();
+            }
 
             // We only extend the viewport by a (tweakable) fraction of the margin, because we want to trigger rendering
             // before we reach it. This has two advantages: Strokes that might take longer to render have a head start

@@ -12,6 +12,15 @@
       <object class="GtkOverlay" id="toolbar_overlay">
         <property name="overflow">hidden</property>
         <child type="overlay">
+          <object class="RnMinimap" id="minimap">
+            <property name="halign">end</property>
+            <property name="valign">end</property>
+            <property name="margin-bottom">66</property>
+            <property name="margin-start">18</property>
+            <property name="margin-end">18</property>
+          </object>
+        </child>
+        <child type="overlay">
           <object class="GtkProgressBar" id="progressbar">
             <property name="halign">fill</property>
             <property name="valign">start</property>

@@ -26,6 +26,7 @@ pub(crate) mod groupediconpicker;
 pub(crate) mod iconpicker;
 pub(crate) mod localsettings;
 pub(crate) mod mainheader;
+mod minimap;
 pub(crate) mod overlays;
 pub(crate) mod penpicker;
 pub(crate) mod penssidebar;

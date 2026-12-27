@@ -180,6 +180,9 @@ impl RnAppWindow {
         self.add_action(&action_touch_drawing);
         let action_focus_mode = gio::PropertyAction::new("focus-mode", self, "focus-mode");
         self.add_action(&action_focus_mode);
+        let action_show_minimap =
+            gio::PropertyAction::new("show-minimap", &self.overlays().minimap(), "visible");
+        self.add_action(&action_show_minimap);
         let action_pen_sounds = gio::PropertyAction::new("pen-sounds", self, "pen-sounds");
         self.add_action(&action_pen_sounds);
         let action_snap_positions =

@@ -345,6 +345,24 @@ impl RnAppWindow {
         //debug!("handling widget flags: '{widget_flags:?}'");
         let is_active_tab = self.active_tab_canvas().as_ref() == Some(canvas);
 
+        if is_active_tab {
+            let minimap = self.overlays().minimap();
+            if widget_flags.store_modified
+                || widget_flags.refresh_ui
+                || widget_flags.hide_undo.is_some()
+            {
+                minimap.invalidate_content();
+            }
+            if widget_flags.redraw
+                || widget_flags.resize
+                || widget_flags.view_modified
+                || widget_flags.zoomed
+                || widget_flags.zoomed_temporarily
+            {
+                minimap.queue_draw();
+            }
+        }
+
         if widget_flags.redraw {
             canvas.queue_draw();
         }

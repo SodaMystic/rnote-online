@@ -159,6 +159,7 @@ mod imp {
         /// Custom buildable Widgets need to register
         fn setup_buildables(&self) {
             RnAppWindow::static_type();
+            crate::minimap::RnMinimap::static_type();
             RnOverlays::static_type();
             RnCanvasWrapper::static_type();
             RnCanvas::static_type();
