@@ -54,7 +54,7 @@
 - [online/test_live.py](files/online/test_live.py.md) — интеграционные тесты HTTP live-канала (включая C3 и C4).
 - [online/test_ws.py](files/online/test_ws.py.md) — 11 интеграционных тестов WebSocket-транспорта (Вариант B, HTTP↔WS, C3/C4).
 - [online/test_blobs.py](files/online/test_blobs.py.md) — 10 интеграционных тестов content-addressed Blob API (Вариант 2 / H4).
-- [online/deploy/example.invalid.advanced.conf](files/online/deploy/example.invalid.advanced.conf.md) — конфиг nginx с поддержкой WebSocket upgrade.
+- [online/deploy/nginx.example.conf](files/online/deploy/nginx.example.conf.md) — обезличенный шаблон nginx с поддержкой WebSocket upgrade.
 
 ### Движок (`crates/rnote-engine/`)
 - [crates/rnote-engine/src/engine/collaboration.rs](files/crates/rnote-engine/src/engine/collaboration.rs.md) — ядро синхронизации `CollaborationState` (C1 исправлен; остались H1, H3, M4).
