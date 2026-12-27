@@ -6,7 +6,7 @@
 - Разделить хранение настроек и данных по ролям: **клиентское должно храниться на клиенте** (камера, масштаб, выбранные инструменты/кисти, палитра, локальные настройки ввода/UI, локальная история undo), а **серверное — на сервере** (состояние и автосохранение комнат, общие документы/объекты, настройки самой комнаты — фон, сетка, формат и политики комнаты).
 
 <div align="center">
-<img src="https://raw.githubusercontent.com/flxzt/rnote/main/crates/rnote-ui/data/icons/scalable/apps/rnote.svg" width="300"></img>
+<img src="crates/rnote-ui/data/icons/scalable/apps/rnote.svg" width="300" alt="Rnote logo">
 </div><br><br><br>
 
 <div align="center">
