@@ -230,7 +230,7 @@ impl StrokeContent {
         draw_pattern: bool,
         optimize_printing: bool,
         margin: f64,
-        image_scale: f64,
+        _image_scale: f64,
     ) -> anyhow::Result<()> {
         let Some(bounds) = self.bounds() else {
             return Ok(());

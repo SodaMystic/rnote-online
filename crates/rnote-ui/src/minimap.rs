@@ -12,77 +12,29 @@ use std::{
     time::Duration,
 };
 
-const DEFAULT_WIDTH: i32 = 160;
-const MIN_WIDTH: i32 = 120;
+const DEFAULT_WIDTH: i32 = 176;
+const MIN_WIDTH: i32 = 144;
 const MAX_WIDTH: i32 = 360;
 const ASPECT_H_OVER_W: f64 = 104.0 / 160.0;
+const HEADER_HEIGHT: i32 = 30;
+const CARD_CORNER_RADIUS: f32 = 11.0;
 
-const PREVIEW_W: usize = 180;
-const PREVIEW_H: usize = 117;
-const PREVIEW_PADDING: f64 = 4.0;
-const MAX_BRUSH_SAMPLES: usize = 48;
+const PREVIEW_W: usize = 360;
+const PREVIEW_H: usize = 234;
+const PREVIEW_PADDING: f64 = 6.0;
+const MAX_BRUSH_SAMPLES: usize = 160;
 
-const PADDING: f64 = 7.0;
-const VIEWPORT_MIN_SIZE: f64 = 5.0;
+const PADDING: f64 = 8.0;
+const VIEWPORT_MIN_SIZE: f64 = 6.0;
 const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 const CURSOR_REFRESH_MS: u64 = 100;
 
-const GRIP_SIZE: f64 = 20.0;
+const GRIP_SIZE: f64 = 18.0;
 const EDGE_MARGIN_TOP: i32 = 68;
 const EDGE_MARGIN_BOTTOM: i32 = 66;
 const EDGE_MARGIN_SIDE: i32 = 18;
 const SCROLL_SCALE_STEP: f64 = 1.12;
 const ZOOM_STEP_FACTOR: f64 = 1.25;
-const ZOOM_BAR_BOTTOM_MARGIN: i32 = 4;
-
-fn ensure_zoom_bar_css() {
-    thread_local! {
-        static REGISTERED: Cell<bool> = const { Cell::new(false) };
-    }
-    REGISTERED.with(|done| {
-        if done.get() {
-            return;
-        }
-        let Some(display) = gdk::Display::default() else {
-            return;
-        };
-        let provider = gtk4::CssProvider::new();
-        provider.load_from_string(
-            ".minimap-zoom-bar { \
-                 background-color: rgba(24, 24, 28, 0.72); \
-                 color: #f5f5f5; \
-                 border: 1px solid rgba(255, 255, 255, 0.16); \
-                 border-radius: 6px; \
-                 box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); \
-             } \
-             .minimap-zoom-bar button { \
-                 min-width: 0; \
-                 min-height: 0; \
-                 padding: 1px 5px; \
-                 margin: 0; \
-                 font-size: 10px; \
-                 font-weight: 600; \
-                 font-feature-settings: \"tnum\"; \
-                 color: #f5f5f5; \
-                 background: transparent; \
-                 border: none; \
-                 border-radius: 5px; \
-             } \
-             .minimap-zoom-bar button:hover { \
-                 background-color: rgba(255, 255, 255, 0.16); \
-             } \
-             .minimap-zoom-bar button:active { \
-                 background-color: rgba(255, 255, 255, 0.28); \
-             }",
-        );
-        gtk4::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-        done.set(true);
-    });
-}
 
 fn clamp_width(width: i32) -> i32 {
     if width <= 0 {
@@ -176,17 +128,21 @@ impl MinimapCorner {
         matches!(self, Self::TopLeft | Self::TopRight)
     }
 
-    /// Inner corner rect (opposite the snapped corner) for resize grip.
-    fn resize_grip_rect(self, w: f64, h: f64) -> graphene::Rect {
+    /// Inner corner rect inside the preview body for resize grip.
+    fn resize_grip_rect(self, w: f64, h: f64, header_h: f64) -> graphene::Rect {
         let x = if self.is_left() { w - GRIP_SIZE } else { 0.0 };
-        let y = if self.is_top() { h - GRIP_SIZE } else { 0.0 };
+        let y = if self.is_top() {
+            (h - GRIP_SIZE).max(header_h)
+        } else {
+            header_h
+        };
         graphene::Rect::new(x as f32, y as f32, GRIP_SIZE as f32, GRIP_SIZE as f32)
     }
 
-    /// Outer top corner rect for the move/drag grip.
-    fn move_grip_rect(self, w: f64, _h: f64) -> graphene::Rect {
+    /// Outer top corner rect inside the preview body for the move/drag grip.
+    fn move_grip_rect(self, w: f64, _h: f64, header_h: f64) -> graphene::Rect {
         let x = if self.is_left() { 0.0 } else { w - GRIP_SIZE };
-        graphene::Rect::new(x as f32, 0.0, GRIP_SIZE as f32, GRIP_SIZE as f32)
+        graphene::Rect::new(x as f32, header_h as f32, GRIP_SIZE as f32, GRIP_SIZE as f32)
     }
 
     fn resize_cursor_name(self) -> &'static str {
@@ -217,6 +173,10 @@ struct MapTransform {
 
 impl MapTransform {
     fn fit(bounds: Aabb, size: Vector2, padding: f64) -> Self {
+        Self::fit_in(bounds, Vector2::ZERO, size, padding)
+    }
+
+    fn fit_in(bounds: Aabb, origin: Vector2, size: Vector2, padding: f64) -> Self {
         let available = (size - Vector2::splat(2.0 * padding)).max(Vector2::ONE);
         let extents = bounds.extents();
         let safe_extents = Vector2::new(
@@ -239,7 +199,7 @@ impl MapTransform {
         };
         Self {
             doc_center: bounds.center(),
-            map_center: size * 0.5,
+            map_center: origin + size * 0.5,
             scale,
         }
     }
@@ -306,8 +266,10 @@ mod imp {
         pub(super) pointer_pos: Cell<Option<Vector2>>,
         pub(super) has_peer_cursors: Cell<bool>,
         pub(super) cursor_timer: RefCell<Option<glib::SourceId>>,
-        pub(super) zoom_bar: gtk4::Box,
+        pub(super) header_bar: gtk4::Box,
         pub(super) zoom_label_btn: gtk4::Button,
+        pub(super) collapse_btn: gtk4::Button,
+        pub(super) collapsed: Cell<bool>,
         pub(super) last_zoom_pct: Cell<Option<i32>>,
         pub(super) zoom_label_idle_queued: Cell<bool>,
     }
@@ -328,8 +290,10 @@ mod imp {
                 pointer_pos: Cell::new(None),
                 has_peer_cursors: Cell::new(false),
                 cursor_timer: RefCell::new(None),
-                zoom_bar: gtk4::Box::new(gtk4::Orientation::Horizontal, 0),
+                header_bar: gtk4::Box::new(gtk4::Orientation::Horizontal, 2),
                 zoom_label_btn: gtk4::Button::with_label("100%"),
+                collapse_btn: gtk4::Button::from_icon_name("go-previous-symbolic"),
+                collapsed: Cell::new(false),
                 last_zoom_pct: Cell::new(Some(100)),
                 zoom_label_idle_queued: Cell::new(false),
             }
@@ -386,14 +350,22 @@ mod imp {
                     let corner = map.imp().corner.get();
                     let w = f64::from(map.width());
                     let h = f64::from(map.height());
+                    let header_h = f64::from(map.current_header_height());
                     let g_pt = graphene::Point::new(x as f32, y as f32);
+                    let collapsed = map.imp().collapsed.get();
 
-                    let claimed = if alt || corner.move_grip_rect(w, h).contains_point(&g_pt) {
+                    let claimed = if alt
+                        || (!collapsed && corner.move_grip_rect(w, h, header_h).contains_point(&g_pt))
+                    {
                         map.begin_move(pt)
-                    } else if corner.resize_grip_rect(w, h).contains_point(&g_pt) {
+                    } else if !collapsed
+                        && corner.resize_grip_rect(w, h, header_h).contains_point(&g_pt)
+                    {
                         map.begin_resize()
-                    } else {
+                    } else if !collapsed && y >= header_h {
                         map.begin_pan(pt)
+                    } else {
+                        false
                     };
                     if claimed {
                         gesture.set_state(gtk4::EventSequenceState::Claimed);
@@ -498,7 +470,12 @@ mod imp {
                     map.imp().hovered.set(false);
                     map.imp().pointer_pos.set(None);
                     if map.imp().drag.get().is_none() {
-                        map.set_cursor_from_name(Some("grab"));
+                        let cursor = if map.imp().collapsed.get() {
+                            "default"
+                        } else {
+                            "grab"
+                        };
+                        map.set_cursor_from_name(Some(cursor));
                     }
                     map.queue_draw();
                 }
@@ -528,16 +505,16 @@ mod imp {
             ));
             map.add_controller(keys);
 
-            ensure_zoom_bar_css();
-            self.zoom_bar.add_css_class("linked");
-            self.zoom_bar.add_css_class("minimap-zoom-bar");
-            self.zoom_bar.set_cursor_from_name(Some("default"));
+            self.header_bar.add_css_class("minimap-header");
+            self.header_bar.add_css_class("has-divider");
+            self.header_bar.set_cursor_from_name(Some("default"));
 
             let zoom_out_btn = gtk4::Button::builder()
-                .label("-")
+                .icon_name("list-remove-symbolic")
                 .tooltip_text("Уменьшить")
                 .css_classes(["flat"])
                 .focus_on_click(false)
+                .hexpand(true)
                 .build();
             zoom_out_btn.connect_clicked(clone!(
                 #[weak]
@@ -545,8 +522,10 @@ mod imp {
                 move |_| map.step_zoom(1.0 / ZOOM_STEP_FACTOR)
             ));
 
-            self.zoom_label_btn.set_tooltip_text(Some("Сбросить масштаб (100%)"));
+            self.zoom_label_btn
+                .set_tooltip_text(Some("Сбросить масштаб (100%)"));
             self.zoom_label_btn.add_css_class("flat");
+            self.zoom_label_btn.add_css_class("minimap-zoom-label");
             self.zoom_label_btn.set_focus_on_click(false);
             self.zoom_label_btn.connect_clicked(clone!(
                 #[weak]
@@ -555,10 +534,11 @@ mod imp {
             ));
 
             let zoom_in_btn = gtk4::Button::builder()
-                .label("+")
+                .icon_name("list-add-symbolic")
                 .tooltip_text("Увеличить")
                 .css_classes(["flat"])
                 .focus_on_click(false)
+                .hexpand(true)
                 .build();
             zoom_in_btn.connect_clicked(clone!(
                 #[weak]
@@ -566,42 +546,59 @@ mod imp {
                 move |_| map.step_zoom(ZOOM_STEP_FACTOR)
             ));
 
-            self.zoom_bar.append(&zoom_out_btn);
-            self.zoom_bar.append(&self.zoom_label_btn);
-            self.zoom_bar.append(&zoom_in_btn);
-            self.zoom_bar.set_parent(&*map);
+            self.collapse_btn.set_tooltip_text(Some("Свернуть карту"));
+            self.collapse_btn.add_css_class("flat");
+            self.collapse_btn.set_focus_on_click(false);
+            self.collapse_btn.connect_clicked(clone!(
+                #[weak]
+                map,
+                move |_| map.toggle_collapsed()
+            ));
+
+            self.header_bar.append(&zoom_out_btn);
+            self.header_bar.append(&self.zoom_label_btn);
+            self.header_bar.append(&zoom_in_btn);
+            self.header_bar.append(&self.collapse_btn);
+            self.header_bar.set_parent(&*map);
         }
 
         fn dispose(&self) {
             self.obj().stop_cursor_timer();
-            self.zoom_bar.unparent();
+            self.header_bar.unparent();
         }
     }
 
     impl WidgetImpl for RnMinimap {
         fn measure(&self, orientation: gtk4::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
             let width = clamp_width(self.width.get());
-            let size = if orientation == gtk4::Orientation::Horizontal {
-                width
+            let (h_min_w, h_nat_w, _, _) =
+                self.header_bar.measure(gtk4::Orientation::Horizontal, -1);
+            let card_w = width.max(h_min_w).max(h_nat_w);
+            if orientation == gtk4::Orientation::Horizontal {
+                (card_w, card_w, -1, -1)
             } else {
-                height_for_width(width)
-            };
-            (size, size, -1, -1)
+                let (h_min_h, h_nat_h, _, _) =
+                    self.header_bar.measure(gtk4::Orientation::Vertical, card_w);
+                let header_h = h_nat_h.max(h_min_h).max(HEADER_HEIGHT);
+                let total_h = if self.collapsed.get() {
+                    header_h
+                } else {
+                    header_h + height_for_width(card_w)
+                };
+                (total_h, total_h, -1, -1)
+            }
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
-            if !self.zoom_bar.is_visible() {
+            if !self.header_bar.is_visible() {
                 return;
             }
-            let (min_w, nat_w, _, _) = self.zoom_bar.measure(gtk4::Orientation::Horizontal, -1);
-            let (min_h, nat_h, _, _) = self.zoom_bar.measure(gtk4::Orientation::Vertical, nat_w);
-            let bar_w = nat_w.max(min_w).min((width - 8).max(0));
-            let bar_h = nat_h.max(min_h).min((height - 8).max(0));
-            let x = (width - bar_w) / 2;
-            let y = (height - bar_h - ZOOM_BAR_BOTTOM_MARGIN).max(0);
-            self.zoom_bar
-                .size_allocate(&gtk4::Allocation::new(x, y, bar_w, bar_h), baseline);
+            let (h_min_h, h_nat_h, _, _) =
+                self.header_bar.measure(gtk4::Orientation::Vertical, width);
+            let header_h = h_nat_h.max(h_min_h).max(HEADER_HEIGHT).min(height.max(0));
+            self.header_bar
+                .size_allocate(&gtk4::Allocation::new(0, 0, width.max(0), header_h), baseline);
         }
 
         fn map(&self) {
@@ -631,115 +628,135 @@ mod imp {
             if w <= 0.0 || h <= 0.0 {
                 return;
             }
-            let engine = canvas.engine_ref();
-            let viewport = engine.camera.viewport();
-            let total_zoom = engine.camera.total_zoom();
-            let document = &engine.document;
-            let transform = match self.drag.get() {
-                Some(DragMode::Pan { transform, .. }) => transform,
-                _ => map.transform(document, viewport),
-            };
-            let paper = document.bounds();
-            let paper_color = gdk::RGBA::from_compose_color(document.config.background.color);
-            let paper_rect = transform.map_rect(paper, 1.0);
+            let header_h = f64::from(map.current_header_height());
+            let total_zoom = canvas.engine_ref().camera.total_zoom();
+            map.schedule_zoom_label_sync(total_zoom);
+
             let full_rect = graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+            let body_h = (h - header_h).max(0.0);
 
-            snapshot.push_clip(&full_rect);
-            snapshot.append_color(&paper_color, &paper_rect);
-
-            if let Some(preview) = self.preview.borrow().as_ref() {
-                snapshot.push_clip(&paper_rect);
-                snapshot.append_texture(
-                    &preview.texture,
-                    &transform.map_rect(preview.texture_bounds, 0.0),
+            if !self.collapsed.get() && body_h > 1.0 {
+                let engine = canvas.engine_ref();
+                let viewport = engine.camera.viewport();
+                let document = &engine.document;
+                let transform = match self.drag.get() {
+                    Some(DragMode::Pan { transform, .. }) => transform,
+                    _ => map.transform(document, viewport),
+                };
+                let paper = document.bounds();
+                let paper_color = gdk::RGBA::from_compose_color(document.config.background.color);
+                let paper_rect = transform.map_rect(paper, 1.0);
+                let body_rect =
+                    graphene::Rect::new(0.0, header_h as f32, w as f32, body_h as f32);
+                let body_rounded = gsk::RoundedRect::new(
+                    body_rect,
+                    graphene::Size::zero(),
+                    graphene::Size::zero(),
+                    graphene::Size::new(CARD_CORNER_RADIUS, CARD_CORNER_RADIUS),
+                    graphene::Size::new(CARD_CORNER_RADIUS, CARD_CORNER_RADIUS),
                 );
+
+                snapshot.push_rounded_clip(&body_rounded);
+                snapshot.append_color(&paper_color, &paper_rect);
+
+                if let Some(preview) = self.preview.borrow().as_ref() {
+                    snapshot.push_clip(&paper_rect);
+                    snapshot.append_texture(
+                        &preview.texture,
+                        &transform.map_rect(preview.texture_bounds, 0.0),
+                    );
+                    snapshot.pop();
+                }
+
+                let mut accent = adw::StyleManager::default().accent_color_rgba();
+                let rect = transform.map_rect(viewport, VIEWPORT_MIN_SIZE);
+                let vp_rounded = gsk::RoundedRect::from_rect(rect, 4.0);
+                accent.set_alpha(0.11);
+                snapshot.push_rounded_clip(&vp_rounded);
+                snapshot.append_color(&accent, &rect);
+                snapshot.pop();
+                accent.set_alpha(0.75);
+                snapshot.append_border(&vp_rounded, &[1.5; 4], &[accent; 4]);
+
+                // Release borrow on engine before querying live peer cursors.
+                drop(engine);
+
+                let peers = crate::collaboration::live::peer_cursors(&canvas);
+                self.has_peer_cursors.set(!peers.is_empty());
+                for (doc_pos, rgba, alpha) in peers {
+                    if !doc_pos.x.is_finite() || !doc_pos.y.is_finite() {
+                        continue;
+                    }
+                    let a = (rgba[3] * alpha).clamp(0.0, 1.0) as f32;
+                    if a <= 0.01 {
+                        continue;
+                    }
+                    let mapped = transform.map_point(doc_pos);
+                    let cx = mapped.x.clamp(4.0, (w - 4.0).max(4.0)) as f32;
+                    let cy = mapped
+                        .y
+                        .clamp(header_h + 4.0, (h - 4.0).max(header_h + 4.0))
+                        as f32;
+
+                    let dot_r = 3.2_f32;
+                    let ring_r = 4.6_f32;
+                    let dot_rect =
+                        graphene::Rect::new(cx - dot_r, cy - dot_r, dot_r * 2.0, dot_r * 2.0);
+                    let ring_rect =
+                        graphene::Rect::new(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0);
+                    let fill = gdk::RGBA::new(
+                        rgba[0].clamp(0.0, 1.0) as f32,
+                        rgba[1].clamp(0.0, 1.0) as f32,
+                        rgba[2].clamp(0.0, 1.0) as f32,
+                        a,
+                    );
+                    let ring = gdk::RGBA::new(1.0, 1.0, 1.0, a);
+                    snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(dot_rect, dot_r));
+                    snapshot.append_color(&fill, &dot_rect);
+                    snapshot.pop();
+                    snapshot.append_border(
+                        &gsk::RoundedRect::from_rect(ring_rect, ring_r),
+                        &[1.4; 4],
+                        &[ring; 4],
+                    );
+                }
+
+                let drag_mode = self.drag.get();
+                if self.hovered.get()
+                    || matches!(drag_mode, Some(DragMode::Move { .. } | DragMode::Resize { .. }))
+                {
+                    let corner = self.corner.get();
+                    let pointer = self.pointer_pos.get();
+                    let is_dark = adw::StyleManager::default().is_dark();
+                    let fg_base = if is_dark { 1.0_f32 } else { 0.1_f32 };
+
+                    let move_rect = corner.move_grip_rect(w, h, header_h);
+                    let move_hot = matches!(drag_mode, Some(DragMode::Move { .. }))
+                        || pointer.is_some_and(|p| {
+                            move_rect.contains_point(&graphene::Point::new(p.x as f32, p.y as f32))
+                        });
+                    draw_move_grip(snapshot, &move_rect, fg_base, move_hot, accent);
+
+                    let resize_rect = corner.resize_grip_rect(w, h, header_h);
+                    let resize_hot = matches!(drag_mode, Some(DragMode::Resize { .. }))
+                        || pointer.is_some_and(|p| {
+                            resize_rect
+                                .contains_point(&graphene::Point::new(p.x as f32, p.y as f32))
+                        });
+                    draw_resize_grip(snapshot, &resize_rect, corner, fg_base, resize_hot, accent);
+                }
+
                 snapshot.pop();
             }
 
-            let mut accent = adw::StyleManager::default().accent_color_rgba();
-            let rect = transform.map_rect(viewport, VIEWPORT_MIN_SIZE);
-            accent.set_alpha(0.13);
-            snapshot.append_color(&accent, &rect);
-            accent.set_alpha(1.0);
-            snapshot.append_border(
-                &gsk::RoundedRect::from_rect(rect, 2.0),
-                &[2.0; 4],
-                &[accent; 4],
-            );
-
-            // Release borrow on engine before querying live peer cursors.
-            drop(engine);
-
-            let peers = crate::collaboration::live::peer_cursors(&canvas);
-            self.has_peer_cursors.set(!peers.is_empty());
-            for (doc_pos, rgba, alpha) in peers {
-                if !doc_pos.x.is_finite() || !doc_pos.y.is_finite() {
-                    continue;
-                }
-                let a = (rgba[3] * alpha).clamp(0.0, 1.0) as f32;
-                if a <= 0.01 {
-                    continue;
-                }
-                let mapped = transform.map_point(doc_pos);
-                let cx = mapped.x.clamp(4.0, (w - 4.0).max(4.0)) as f32;
-                let cy = mapped.y.clamp(4.0, (h - 4.0).max(4.0)) as f32;
-
-                let dot_r = 3.5_f32;
-                let ring_r = 5.0_f32;
-                let dot_rect =
-                    graphene::Rect::new(cx - dot_r, cy - dot_r, dot_r * 2.0, dot_r * 2.0);
-                let ring_rect =
-                    graphene::Rect::new(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0);
-                let fill = gdk::RGBA::new(
-                    rgba[0].clamp(0.0, 1.0) as f32,
-                    rgba[1].clamp(0.0, 1.0) as f32,
-                    rgba[2].clamp(0.0, 1.0) as f32,
-                    a,
-                );
-                let ring = gdk::RGBA::new(1.0, 1.0, 1.0, a);
-                snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(dot_rect, dot_r));
-                snapshot.append_color(&fill, &dot_rect);
-                snapshot.pop();
-                snapshot.append_border(
-                    &gsk::RoundedRect::from_rect(ring_rect, ring_r),
-                    &[1.5; 4],
-                    &[ring; 4],
-                );
-            }
-
-            let drag_mode = self.drag.get();
-            if self.hovered.get()
-                || matches!(drag_mode, Some(DragMode::Move { .. } | DragMode::Resize { .. }))
-            {
-                let corner = self.corner.get();
-                let pointer = self.pointer_pos.get();
-                let is_dark = adw::StyleManager::default().is_dark();
-                let fg_base = if is_dark { 1.0_f32 } else { 0.1_f32 };
-
-                let move_rect = corner.move_grip_rect(w, h);
-                let move_hot = matches!(drag_mode, Some(DragMode::Move { .. }))
-                    || pointer.is_some_and(|p| {
-                        move_rect.contains_point(&graphene::Point::new(p.x as f32, p.y as f32))
-                    });
-                draw_move_grip(snapshot, &move_rect, fg_base, move_hot, accent);
-
-                let resize_rect = corner.resize_grip_rect(w, h);
-                let resize_hot = matches!(drag_mode, Some(DragMode::Resize { .. }))
-                    || pointer.is_some_and(|p| {
-                        resize_rect.contains_point(&graphene::Point::new(p.x as f32, p.y as f32))
-                    });
-                draw_resize_grip(snapshot, &resize_rect, corner, fg_base, resize_hot, accent);
-            }
-
-            if let Some(DragMode::Move { target_corner, .. }) = drag_mode {
-                let mut border_color = accent;
+            if let Some(DragMode::Move { target_corner, .. }) = self.drag.get() {
+                let mut border_color = adw::StyleManager::default().accent_color_rgba();
                 border_color.set_alpha(0.85);
                 snapshot.append_border(
-                    &gsk::RoundedRect::from_rect(full_rect, 9.0),
+                    &gsk::RoundedRect::from_rect(full_rect, CARD_CORNER_RADIUS),
                     &[2.0; 4],
                     &[border_color; 4],
                 );
-                // Show a compact target-corner snap badge inside the preview while dragging.
                 let dot_x = if target_corner.is_left() {
                     10.0_f32
                 } else {
@@ -756,10 +773,7 @@ mod imp {
                 snapshot.pop();
             }
 
-            snapshot.pop();
-
-            map.schedule_zoom_label_sync(total_zoom);
-            map.snapshot_child(&self.zoom_bar, snapshot);
+            map.snapshot_child(&self.header_bar, snapshot);
         }
     }
 }
@@ -850,6 +864,33 @@ impl RnMinimap {
         self.set_canvas_zoom(current * factor);
     }
 
+    fn current_header_height(&self) -> i32 {
+        let allocated = self.imp().header_bar.height();
+        if allocated > 0 {
+            allocated
+        } else {
+            HEADER_HEIGHT
+        }
+    }
+
+    fn toggle_collapsed(&self) {
+        let imp = self.imp();
+        let next = !imp.collapsed.get();
+        imp.collapsed.set(next);
+        if next {
+            imp.header_bar.remove_css_class("has-divider");
+            imp.collapse_btn.set_icon_name("go-next-symbolic");
+            imp.collapse_btn.set_tooltip_text(Some("Развернуть карту"));
+        } else {
+            imp.header_bar.add_css_class("has-divider");
+            imp.collapse_btn.set_icon_name("go-previous-symbolic");
+            imp.collapse_btn.set_tooltip_text(Some("Свернуть карту"));
+            self.schedule_preview();
+        }
+        self.queue_resize();
+        self.queue_draw();
+    }
+
     fn reset_zoom(&self) {
         self.set_canvas_zoom(Camera::ZOOM_DEFAULT);
     }
@@ -890,13 +931,18 @@ impl RnMinimap {
             self.set_cursor_from_name(Some("grab"));
             return;
         };
+        let header_h = f64::from(self.current_header_height());
+        if self.imp().collapsed.get() || p.y < header_h {
+            self.set_cursor_from_name(Some("default"));
+            return;
+        }
         let corner = self.imp().corner.get();
         let w = f64::from(self.width());
         let h = f64::from(self.height());
         let g_pt = graphene::Point::new(p.x as f32, p.y as f32);
-        let cursor = if corner.move_grip_rect(w, h).contains_point(&g_pt) {
+        let cursor = if corner.move_grip_rect(w, h, header_h).contains_point(&g_pt) {
             "move"
-        } else if corner.resize_grip_rect(w, h).contains_point(&g_pt) {
+        } else if corner.resize_grip_rect(w, h, header_h).contains_point(&g_pt) {
             corner.resize_cursor_name()
         } else {
             "grab"
@@ -943,6 +989,7 @@ impl RnMinimap {
     fn schedule_preview(&self) {
         let imp = self.imp();
         if !self.is_mapped()
+            || imp.collapsed.get()
             || !imp.dirty.get()
             || imp.canvas.upgrade().is_none()
             || imp.rendering.replace(true)
@@ -1006,9 +1053,12 @@ impl RnMinimap {
         if document.config.layout.is_fixed_width() {
             bounds.merge(&document.bounds());
         }
-        MapTransform::fit(
+        let header_h = f64::from(self.current_header_height());
+        let body_h = (f64::from(self.height()) - header_h).max(1.0);
+        MapTransform::fit_in(
             bounds,
-            Vector2::new(f64::from(self.width()), f64::from(self.height())),
+            Vector2::new(0.0, header_h),
+            Vector2::new(f64::from(self.width()), body_h),
             PADDING,
         )
     }
@@ -1301,8 +1351,26 @@ impl RasterCanvas {
         self.pixels[idx + 3] = ((sa + da * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     }
 
-    fn stamp_blob(&mut self, cx: f64, cy: f64, radius: f64, color: [f64; 4]) {
-        if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius <= 0.0 {
+    fn stamp_dot(&mut self, cx: f64, cy: f64, radius: f64, color: [f64; 4]) {
+        self.stroke_segment(cx, cy, cx, cy, radius, color);
+    }
+
+    fn stroke_segment(
+        &mut self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        radius: f64,
+        color: [f64; 4],
+    ) {
+        if !x0.is_finite()
+            || !y0.is_finite()
+            || !x1.is_finite()
+            || !y1.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+        {
             return;
         }
         let sa = color[3].clamp(0.0, 1.0) as f32;
@@ -1313,30 +1381,47 @@ impl RasterCanvas {
         let sg = color[1].clamp(0.0, 1.0) as f32;
         let sb = color[2].clamp(0.0, 1.0) as f32;
 
-        let r = radius.clamp(1.0, 6.0);
-        let r_outer = r + 0.7;
+        let r = radius.clamp(0.35, 3.0);
+        let aa = 0.75;
+        let r_outer = r + aa;
         let r_outer_sq = r_outer * r_outer;
-        let inv_soft = 1.0 / (r * 0.55).max(0.8);
 
-        let x0 = (cx - r_outer - 1.0).floor().max(0.0) as usize;
-        let y0 = (cy - r_outer - 1.0).floor().max(0.0) as usize;
-        let x1 = ((cx + r_outer + 1.0).ceil() as isize).clamp(0, self.width as isize) as usize;
-        let y1 = ((cy + r_outer + 1.0).ceil() as isize).clamp(0, self.height as isize) as usize;
-        if x0 >= x1 || y0 >= y1 {
+        let bx0 = (x0.min(x1) - r_outer - 1.0).floor().max(0.0) as usize;
+        let by0 = (y0.min(y1) - r_outer - 1.0).floor().max(0.0) as usize;
+        let bx1 = ((x0.max(x1) + r_outer + 1.0).ceil() as isize).clamp(0, self.width as isize)
+            as usize;
+        let by1 = ((y0.max(y1) + r_outer + 1.0).ceil() as isize).clamp(0, self.height as isize)
+            as usize;
+        if bx0 >= bx1 || by0 >= by1 {
             return;
         }
 
-        for y in y0..y1 {
-            let dy = (y as f64 + 0.5) - cy;
-            let dy2 = dy * dy;
-            for x in x0..x1 {
-                let dx = (x as f64 + 0.5) - cx;
-                let dist_sq = dx * dx + dy2;
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let seg_len_sq = dx * dx + dy * dy;
+
+        for y in by0..by1 {
+            let py = y as f64 + 0.5;
+            for x in bx0..bx1 {
+                let px = x as f64 + 0.5;
+                let dist_sq = if seg_len_sq <= 1e-6 {
+                    let vx = px - x0;
+                    let vy = py - y0;
+                    vx * vx + vy * vy
+                } else {
+                    let t = (((px - x0) * dx + (py - y0) * dy) / seg_len_sq).clamp(0.0, 1.0);
+                    let qx = x0 + dx * t;
+                    let qy = y0 + dy * t;
+                    let vx = px - qx;
+                    let vy = py - qy;
+                    vx * vx + vy * vy
+                };
                 if dist_sq >= r_outer_sq {
                     continue;
                 }
-                let falloff = ((r_outer - dist_sq.sqrt()) * inv_soft).clamp(0.0, 1.0) as f32;
-                self.blend_pixel(x, y, sr, sg, sb, sa * falloff);
+                let dist = dist_sq.sqrt();
+                let cov = ((r_outer - dist) / aa).clamp(0.0, 1.0) as f32;
+                self.blend_pixel(x, y, sr, sg, sb, sa * cov);
             }
         }
     }
@@ -1355,15 +1440,15 @@ impl RasterCanvas {
         let sg = color[1].clamp(0.0, 1.0) as f32;
         let sb = color[2].clamp(0.0, 1.0) as f32;
 
-        let (x0f, x1f) = if x_max - x_min < 2.0 {
+        let (x0f, x1f) = if x_max - x_min < 1.0 {
             let mid = (x_min + x_max) * 0.5;
-            (mid - 1.0, mid + 1.0)
+            (mid - 0.5, mid + 0.5)
         } else {
             (x_min, x_max)
         };
-        let (y0f, y1f) = if y_max - y_min < 2.0 {
+        let (y0f, y1f) = if y_max - y_min < 1.0 {
             let mid = (y_min + y_max) * 0.5;
-            (mid - 1.0, mid + 1.0)
+            (mid - 0.5, mid + 0.5)
         } else {
             (y_min, y_max)
         };
@@ -1419,7 +1504,7 @@ impl RasterCanvas {
     }
 }
 
-/// Fast blob/heatmap raster preview directly into a premultiplied RGBA8 buffer.
+/// Fast crisp raster preview directly into a premultiplied RGBA8 buffer.
 /// Returns `(content_bounds, texture_bounds, rgba_bytes)`.
 fn render_preview(content: StrokeContent) -> Option<(Aabb, Aabb, Vec<u8>)> {
     if content.strokes.is_empty() {
@@ -1436,44 +1521,30 @@ fn render_preview(content: StrokeContent) -> Option<(Aabb, Aabb, Vec<u8>)> {
                 let Some(color) = stroke.style.stroke_color() else {
                     continue;
                 };
-                let radius = (stroke.style.stroke_width() * 0.5 * transform.scale).clamp(1.6, 3.2);
+                let is_highlighter = color.a < 0.99;
+                let max_r = if is_highlighter { 2.4 } else { 1.15 };
+                let min_r = if is_highlighter { 0.8 } else { 0.42 };
+                let radius = (stroke.style.stroke_width() * 0.5 * transform.scale).clamp(min_r, max_r);
+                let alpha_scale = if is_highlighter { 0.65 } else { 0.78 };
+                let rgba = color_to_rgba(color, alpha_scale);
                 let segments = &stroke.path.segments;
                 if segments.is_empty() {
                     let p = transform.map_point(stroke.path.start.pos);
-                    raster.stamp_blob(p.x, p.y, radius, color_to_rgba(color, 1.0));
+                    raster.stamp_dot(p.x, p.y, radius.max(0.55), color_to_rgba(color, 0.9));
                 } else {
-                    let rgba = color_to_rgba(color, 0.55);
                     let mut prev = transform.map_point(stroke.path.start.pos);
-                    raster.stamp_blob(prev.x, prev.y, radius, rgba);
                     let len = segments.len();
                     let stride = len.div_ceil(MAX_BRUSH_SAMPLES).max(1);
                     let mut last_idx = None;
-                    let mut stamp_step = |curr: Vector2| {
-                        let d = curr - prev;
-                        if d.x.is_finite() && d.y.is_finite() {
-                            let dist = d.x.hypot(d.y);
-                            if dist > radius * 1.5 && dist.is_finite() {
-                                let steps = ((dist / (radius * 1.2)).ceil() as usize).min(24);
-                                for s in 1..steps {
-                                    let t = s as f64 / steps as f64;
-                                    raster.stamp_blob(
-                                        prev.x + d.x * t,
-                                        prev.y + d.y * t,
-                                        radius,
-                                        rgba,
-                                    );
-                                }
-                            }
-                            raster.stamp_blob(curr.x, curr.y, radius, rgba);
-                            prev = curr;
-                        }
-                    };
                     for (idx, seg) in segments.iter().enumerate().step_by(stride) {
-                        stamp_step(transform.map_point(seg.end().pos));
+                        let curr = transform.map_point(seg.end().pos);
+                        raster.stroke_segment(prev.x, prev.y, curr.x, curr.y, radius, rgba);
+                        prev = curr;
                         last_idx = Some(idx);
                     }
                     if last_idx != Some(len - 1) {
-                        stamp_step(transform.map_point(segments[len - 1].end().pos));
+                        let curr = transform.map_point(segments[len - 1].end().pos);
+                        raster.stroke_segment(prev.x, prev.y, curr.x, curr.y, radius, rgba);
                     }
                 }
             }
@@ -1482,7 +1553,7 @@ fn render_preview(content: StrokeContent) -> Option<(Aabb, Aabb, Vec<u8>)> {
                 let min_p = transform.map_point(b.mins);
                 let max_p = transform.map_point(b.maxs);
                 if let Some(fill) = stroke.style.fill_color() {
-                    raster.stamp_rect(min_p.x, min_p.y, max_p.x, max_p.y, color_to_rgba(fill, 0.7));
+                    raster.stamp_rect(min_p.x, min_p.y, max_p.x, max_p.y, color_to_rgba(fill, 0.55));
                 }
                 if let Some(stroke_color) = stroke.style.stroke_color() {
                     raster.stroke_rect(
@@ -1490,7 +1561,7 @@ fn render_preview(content: StrokeContent) -> Option<(Aabb, Aabb, Vec<u8>)> {
                         min_p.y,
                         max_p.x,
                         max_p.y,
-                        color_to_rgba(stroke_color, 0.7),
+                        color_to_rgba(stroke_color, 0.72),
                     );
                 }
             }
@@ -1503,7 +1574,7 @@ fn render_preview(content: StrokeContent) -> Option<(Aabb, Aabb, Vec<u8>)> {
                     min_p.y,
                     max_p.x,
                     max_p.y,
-                    color_to_rgba(stroke.text_style.color, 0.55),
+                    color_to_rgba(stroke.text_style.color, 0.45),
                 );
             }
             image @ (Stroke::BitmapImage(_) | Stroke::VectorImage(_)) => {
@@ -1515,7 +1586,14 @@ fn render_preview(content: StrokeContent) -> Option<(Aabb, Aabb, Vec<u8>)> {
                     min_p.y,
                     max_p.x,
                     max_p.y,
-                    [0.41, 0.48, 0.62, 0.55],
+                    [0.54, 0.57, 0.62, 0.42],
+                );
+                raster.stroke_rect(
+                    min_p.x,
+                    min_p.y,
+                    max_p.x,
+                    max_p.y,
+                    [0.54, 0.57, 0.62, 0.60],
                 );
             }
         }

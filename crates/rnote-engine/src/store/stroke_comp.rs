@@ -433,6 +433,7 @@ impl StrokeStore {
     /// Scale the strokes with the factor.
     ///
     /// The strokes then need to update their rendering.
+    #[allow(dead_code)]
     pub(crate) fn scale_strokes(&mut self, keys: &[StrokeKey], scale: Vector2) {
         keys.iter().for_each(|&key| {
             if let Some(stroke) = Arc::make_mut(&mut self.stroke_components)
@@ -451,6 +452,7 @@ impl StrokeStore {
     /// Scale the stroke rendering images.
     ///
     /// The strokes then need to update their rendering.
+    #[allow(dead_code)]
     pub(crate) fn scale_strokes_images(&mut self, keys: &[StrokeKey], scale: Vector2) {
         keys.iter().for_each(|&key| {
             if let Some(render_comp) = self.render_components.get_mut(key) {
