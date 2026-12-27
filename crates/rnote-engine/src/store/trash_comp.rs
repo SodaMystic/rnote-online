@@ -3,8 +3,10 @@ use super::chrono_comp::StrokeLayer;
 use super::{StrokeKey, StrokeStore};
 use crate::WidgetFlags;
 use crate::strokes::{BrushStroke, Stroke};
-use p2d::bounding_volume::{Aabb, BoundingVolume};
+use p2d::bounding_volume::Aabb;
+use p2d::math::Vector2;
 use rnote_compose::PenPath;
+use rnote_compose::penpath::Segment;
 use rnote_compose::shapes::Shapeable;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -19,6 +21,99 @@ pub struct TrashComponent {
 impl Default for TrashComponent {
     fn default() -> Self {
         Self { trashed: false }
+    }
+}
+
+fn circle_intersects_aabb(center: Vector2, radius: f64, aabb: &Aabb) -> bool {
+    let cx = center.x.clamp(aabb.mins.x, aabb.maxs.x);
+    let cy = center.y.clamp(aabb.mins.y, aabb.maxs.y);
+    let dx = center.x - cx;
+    let dy = center.y - cy;
+    dx * dx + dy * dy <= radius * radius
+}
+
+fn point_to_line_seg_dist_sq(p: Vector2, a: Vector2, b: Vector2) -> f64 {
+    let ab = b - a;
+    let ab_len_sq = ab.x * ab.x + ab.y * ab.y;
+    if ab_len_sq <= f64::EPSILON {
+        let d = p - a;
+        return d.x * d.x + d.y * d.y;
+    }
+    let t = (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / ab_len_sq).clamp(0.0, 1.0);
+    let cx = a.x + t * ab.x;
+    let cy = a.y + t * ab.y;
+    let dx = p.x - cx;
+    let dy = p.y - cy;
+    dx * dx + dy * dy
+}
+
+fn circle_intersects_segment(center: Vector2, radius: f64, start: Vector2, seg: &Segment) -> bool {
+    let r_sq = radius * radius;
+    match seg {
+        Segment::LineTo { end } => point_to_line_seg_dist_sq(center, start, end.pos) <= r_sq,
+        Segment::QuadBezTo { cp, end } => {
+            let mut hit = false;
+            let mut prev = start;
+            kurbo::flatten(
+                [
+                    kurbo::PathEl::MoveTo(kurbo::Point::new(start.x, start.y)),
+                    kurbo::PathEl::QuadTo(
+                        kurbo::Point::new(cp.x, cp.y),
+                        kurbo::Point::new(end.pos.x, end.pos.y),
+                    ),
+                ],
+                0.5,
+                |el| {
+                    if hit {
+                        return;
+                    }
+                    match el {
+                        kurbo::PathEl::MoveTo(p) => prev = Vector2::new(p.x, p.y),
+                        kurbo::PathEl::LineTo(p) => {
+                            let next = Vector2::new(p.x, p.y);
+                            if point_to_line_seg_dist_sq(center, prev, next) <= r_sq {
+                                hit = true;
+                            }
+                            prev = next;
+                        }
+                        _ => {}
+                    }
+                },
+            );
+            hit
+        }
+        Segment::CubBezTo { cp1, cp2, end } => {
+            let mut hit = false;
+            let mut prev = start;
+            kurbo::flatten(
+                [
+                    kurbo::PathEl::MoveTo(kurbo::Point::new(start.x, start.y)),
+                    kurbo::PathEl::CurveTo(
+                        kurbo::Point::new(cp1.x, cp1.y),
+                        kurbo::Point::new(cp2.x, cp2.y),
+                        kurbo::Point::new(end.pos.x, end.pos.y),
+                    ),
+                ],
+                0.5,
+                |el| {
+                    if hit {
+                        return;
+                    }
+                    match el {
+                        kurbo::PathEl::MoveTo(p) => prev = Vector2::new(p.x, p.y),
+                        kurbo::PathEl::LineTo(p) => {
+                            let next = Vector2::new(p.x, p.y);
+                            if point_to_line_seg_dist_sq(center, prev, next) <= r_sq {
+                                hit = true;
+                            }
+                            prev = next;
+                        }
+                        _ => {}
+                    }
+                },
+            );
+            hit
+        }
     }
 }
 
@@ -84,6 +179,8 @@ impl StrokeStore {
     ) -> WidgetFlags {
         let mut widget_flags = WidgetFlags::default();
 
+        let center = eraser_bounds.center();
+        let radius = eraser_bounds.half_extents().x.min(eraser_bounds.half_extents().y);
         let candidate_keys = self.key_tree.keys_intersecting_bounds(eraser_bounds);
 
         for key in candidate_keys {
@@ -96,10 +193,10 @@ impl StrokeStore {
             if let Some(stroke) = self.stroke_components.get(key) {
                 match stroke.as_ref() {
                     Stroke::BrushStroke(_) | Stroke::ShapeStroke(_) => {
-                        // First check if eraser even intersects stroke bounds, avoiding unnecessary work
-                        if eraser_bounds.intersects(&stroke.bounds()) {
+                        // First check if eraser circle even intersects stroke bounds, avoiding unnecessary work
+                        if circle_intersects_aabb(center, radius, &stroke.bounds()) {
                             for hitbox in stroke.hitboxes().into_iter() {
-                                if eraser_bounds.intersects(&hitbox) {
+                                if circle_intersects_aabb(center, radius, &hitbox) {
                                     trash_current_stroke = true;
 
                                     break;
@@ -137,6 +234,8 @@ impl StrokeStore {
         let mut modified_keys = vec![];
         let mut new_strokes: Vec<(Stroke, StrokeLayer)> = vec![];
 
+        let center = eraser_bounds.center();
+        let radius = eraser_bounds.half_extents().x.min(eraser_bounds.half_extents().y);
         let candidate_keys = self.key_tree.keys_intersecting_bounds(eraser_bounds);
 
         for key in candidate_keys {
@@ -153,7 +252,7 @@ impl StrokeStore {
             let layer = chrono_comp.layer;
             let stroke_bounds = stroke_ref.bounds();
 
-            if !eraser_bounds.intersects(&stroke_bounds) {
+            if !circle_intersects_aabb(center, radius, &stroke_bounds) {
                 continue;
             }
 
@@ -163,10 +262,24 @@ impl StrokeStore {
 
             match stroke_ref.as_ref() {
                 Stroke::BrushStroke(brushstroke) => {
+                    let half_w = brushstroke.style.stroke_width() * 0.5;
                     let mut hits = brushstroke
                         .path
-                        .hittest(&eraser_bounds, brushstroke.style.stroke_width() * 0.5)
-                        .into_iter();
+                        .hittest(&eraser_bounds, half_w)
+                        .into_iter()
+                        .filter(|&idx| {
+                            let seg_start = if idx == 0 {
+                                brushstroke.path.start.pos
+                            } else {
+                                brushstroke.path.segments[idx - 1].end().pos
+                            };
+                            circle_intersects_segment(
+                                center,
+                                radius + half_w,
+                                seg_start,
+                                &brushstroke.path.segments[idx],
+                            )
+                        });
 
                     if let Some(first_hit) = hits.next() {
                         let mut split = Vec::new();
@@ -220,7 +333,7 @@ impl StrokeStore {
                     if stroke_ref
                         .hitboxes()
                         .iter()
-                        .any(|hitbox_elem| eraser_bounds.intersects(hitbox_elem))
+                        .any(|hitbox_elem| circle_intersects_aabb(center, radius, hitbox_elem))
                     {
                         trash_current_stroke = true;
                         stroke_modified = true;
@@ -263,5 +376,84 @@ impl StrokeStore {
         }
 
         (modified_keys, widget_flags)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rnote_compose::penpath::Element;
+    use rnote_compose::style::Style;
+    use rnote_compose::style::smooth::SmoothOptions;
+
+    fn make_line_brushstroke(points: &[(f64, f64)], stroke_width: f64) -> Stroke {
+        let mut iter = points.iter().copied();
+        let (sx, sy) = iter.next().unwrap();
+        let start = Element::new(Vector2::new(sx, sy), 0.5);
+        let segments = iter.map(|(x, y)| Segment::LineTo {
+            end: Element::new(Vector2::new(x, y), 0.5),
+        });
+        let mut opts = SmoothOptions::default();
+        opts.stroke_width = stroke_width;
+        Stroke::BrushStroke(BrushStroke::from_penpath(
+            PenPath::new_w_segments(start, segments),
+            Style::Smooth(opts),
+        ))
+    }
+
+    #[test]
+    fn eraser_trash_uses_circle_not_square_corners() {
+        let mut store = StrokeStore::default();
+        let eraser_bounds = Aabb::from_half_extents(Vector2::ZERO, Vector2::splat(20.0));
+        let viewport = Aabb::from_half_extents(Vector2::ZERO, Vector2::splat(100.0));
+
+        // Corner stroke lies inside [-20, 20]^2 square, but outside radius-20 circle
+        // (distance from origin at (17, 17) is ~24.04 > 20 + 1).
+        let corner_key = store.insert_stroke(
+            make_line_brushstroke(&[(17.0, 17.0), (18.0, 17.0)], 2.0),
+            None,
+        );
+        let inside_key = store.insert_stroke(
+            make_line_brushstroke(&[(-5.0, 0.0), (5.0, 0.0)], 2.0),
+            None,
+        );
+
+        let wf = store.trash_colliding_strokes(eraser_bounds, viewport);
+        assert!(wf.store_modified);
+        assert_eq!(store.trashed(corner_key), Some(false));
+        assert_eq!(store.trashed(inside_key), Some(true));
+    }
+
+    #[test]
+    fn eraser_split_uses_circle_not_square_corners() {
+        let mut store = StrokeStore::default();
+        let eraser_bounds = Aabb::from_half_extents(Vector2::ZERO, Vector2::splat(20.0));
+        let viewport = Aabb::from_half_extents(Vector2::ZERO, Vector2::splat(100.0));
+
+        let corner_key = store.insert_stroke(
+            make_line_brushstroke(&[(16.5, 17.5), (17.5, 17.5), (18.5, 17.5)], 2.0),
+            None,
+        );
+        let inside_key = store.insert_stroke(
+            make_line_brushstroke(
+                &[
+                    (-40.0, 0.0),
+                    (-25.0, 0.0),
+                    (-5.0, 0.0),
+                    (5.0, 0.0),
+                    (25.0, 0.0),
+                    (40.0, 0.0),
+                ],
+                2.0,
+            ),
+            None,
+        );
+
+        let (modified, wf) = store.split_colliding_strokes(eraser_bounds, viewport);
+        assert!(wf.store_modified);
+        assert!(!modified.contains(&corner_key));
+        assert_eq!(store.trashed(corner_key), Some(false));
+        assert!(modified.contains(&inside_key));
+        assert_eq!(store.trashed(inside_key), Some(false));
     }
 }

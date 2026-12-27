@@ -269,6 +269,7 @@ pub(super) struct Live {
     cursor: Option<Point>,
     cursor_dirty: bool,
     local_tool: Tool,
+    local_tool_width: f32,
     brush: Option<ActiveBrush>,
     activity: Option<(Mode, Bounds)>,
     laser_held: bool,
@@ -652,16 +653,16 @@ impl Live {
 
         let overlay = self.overlays.entry(sender.clone()).or_default();
         match frame {
-            LiveFrame::Cursor { tool, x, y } => {
+            LiveFrame::Cursor { tool, x, y, width } => {
                 if let Some(peer) = self.peers.iter_mut().find(|p| p.client == sender) {
                     peer.tool = tool;
                 }
                 match &mut overlay.cursor {
                     Some(cursor) => {
-                        cursor.move_to([x, y], tool, now);
+                        cursor.move_to([x, y], tool, width, now);
                     }
                     None => {
-                        overlay.cursor = Some(cursor::Cursor::new([x, y], tool, now));
+                        overlay.cursor = Some(cursor::Cursor::new([x, y], tool, width, now));
                     }
                 }
             }
@@ -797,11 +798,12 @@ impl Live {
         let check_tool = self
             .last_tool_check
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
-        if check_tool {
+        if check_tool || (self.cursor_dirty && self.cursor.is_some()) {
             self.last_tool_check = Some(Instant::now());
-            let tool = input::detect_tool(canvas, &engine, self);
-            if tool != self.local_tool {
+            let (tool, width) = input::detect_tool_and_width(canvas, &engine, self);
+            if tool != self.local_tool || (width - self.local_tool_width).abs() > 0.05 {
                 self.local_tool = tool;
+                self.local_tool_width = width;
                 if self.cursor.is_some() {
                     self.cursor_dirty = true;
                 }
@@ -832,7 +834,7 @@ impl Live {
 
         if self.cursor_dirty {
             let frame = match self.cursor {
-                Some([x, y, _]) => encode_cursor(self.local_tool, x, y),
+                Some([x, y, _]) => encode_cursor(self.local_tool, x, y, self.local_tool_width),
                 None => encode_hide(),
             };
             self.cursor_dirty = false;
@@ -1006,9 +1008,9 @@ impl Live {
             let overlay = self.overlays.entry(sender.clone()).or_default();
             match event {
                 Event::Cursor { x, y } => match &mut overlay.cursor {
-                    Some(cursor) => moved |= cursor.move_to([x, y], Tool::Brush, now),
+                    Some(cursor) => moved |= cursor.move_to([x, y], Tool::Brush, 0.0, now),
                     None => {
-                        overlay.cursor = Some(cursor::Cursor::new([x, y], Tool::Brush, now));
+                        overlay.cursor = Some(cursor::Cursor::new([x, y], Tool::Brush, 0.0, now));
                         moved = true;
                     }
                 },

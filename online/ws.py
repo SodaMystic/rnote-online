@@ -33,6 +33,7 @@ OP_DURABLE_C2S_GZIP = 0x10
 OP_DURABLE_S2C_GZIP = 0x11
 
 _CURSOR_STRUCT = struct.Struct("<Bdd")
+_CURSOR_W_STRUCT = struct.Struct("<Bddf")
 _INK_BEGIN_TAIL_STRUCT = struct.Struct("<ddBfBBBB")
 _DELTA_POINT_STRUCT = struct.Struct("<hhB")
 _ABS_POINT_STRUCT = struct.Struct("<ddB")
@@ -83,7 +84,7 @@ class WsPeer:
     ws: web.WebSocketResponse
     tool: int = 0
     guest_num: int | None = None
-    cursor: tuple[int, float, float] | None = None
+    cursor: tuple[int, float, float, float] | None = None
     active_strokes: dict[str, ActiveStroke] = field(default_factory=dict)
     activity: tuple[int, tuple[float, float, float, float] | None] | None = None
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -161,8 +162,12 @@ async def _prepare_json_frame(
     return _encode_json_frame_sync(payload, dump_fn, gzip_min_bytes)
 
 
-def _encode_cursor_replay(peer_id: int, cursor: tuple[int, float, float]) -> bytes:
-    tool, x, y = cursor
+def _encode_cursor_replay(peer_id: int, cursor: tuple[int, float, float, float]) -> bytes:
+    tool, x, y, width = cursor
+    if width > 0.0:
+        return _BROADCAST_PREFIX_STRUCT.pack(OP_CURSOR, peer_id) + _CURSOR_W_STRUCT.pack(
+            tool, x, y, width
+        )
     return _BROADCAST_PREFIX_STRUCT.pack(OP_CURSOR, peer_id) + _CURSOR_STRUCT.pack(tool, x, y)
 
 
@@ -225,13 +230,19 @@ def _parse_and_apply_live_frame(peer: WsPeer, data: bytes) -> bytes | None:
     plen = len(payload)
 
     if opcode == OP_CURSOR:
-        if plen != _CURSOR_STRUCT.size:
+        if plen == _CURSOR_STRUCT.size:
+            tool, x, y = _CURSOR_STRUCT.unpack(payload)
+            width = 0.0
+        elif plen == _CURSOR_W_STRUCT.size:
+            tool, x, y, width = _CURSOR_W_STRUCT.unpack(payload)
+            if not _valid_width(width):
+                return None
+        else:
             return None
-        tool, x, y = _CURSOR_STRUCT.unpack(payload)
         if tool > 6 or not _valid_coord(x) or not _valid_coord(y):
             return None
         peer.tool = tool
-        peer.cursor = (tool, x, y)
+        peer.cursor = (tool, x, y, width)
         return _BROADCAST_PREFIX_STRUCT.pack(OP_CURSOR, peer.peer_id) + data[1:]
 
     if opcode == OP_HIDE:

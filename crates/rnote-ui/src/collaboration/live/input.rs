@@ -4,33 +4,73 @@ use gtk4::{prelude::*, subclass::prelude::*};
 use rnote_compose::{penevent::PenState, penpath::Element};
 use rnote_engine::{
     Engine,
-    pens::{PenStyle, pensconfig::brushconfig::BrushStyle},
+    pens::{
+        PenStyle,
+        pensconfig::{brushconfig::BrushStyle, shaperconfig::ShaperStyle},
+    },
 };
 use std::time::Instant;
 
-pub(super) fn detect_tool(canvas: &RnCanvas, engine: &Engine, live: &Live) -> Tool {
+#[inline]
+fn sanitize_width(width: f64) -> f32 {
+    if width.is_finite() && width > 0.0 {
+        (width as f32).min(1e5)
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn detect_tool_and_width(canvas: &RnCanvas, engine: &Engine, live: &Live) -> (Tool, f32) {
     if live.laser_held || live.laser_drag || engine.is_laser_tool() {
-        return Tool::Laser;
+        return (Tool::Laser, 0.0);
     }
     match engine.current_pen_style_w_override() {
         PenStyle::Brush => {
-            let is_marker = canvas
-                .root()
-                .and_downcast::<RnAppWindow>()
-                .is_some_and(|w| {
-                    w.engine_config().read().pens_config.brush_config.style == BrushStyle::Marker
-                });
-            if is_marker {
-                Tool::Highlighter
-            } else {
-                Tool::Brush
+            let Some(w) = canvas.root().and_downcast::<RnAppWindow>() else {
+                return (Tool::Brush, 0.0);
+            };
+            let config = w.engine_config();
+            let guard = config.read();
+            let brush = &guard.pens_config.brush_config;
+            match brush.style {
+                BrushStyle::Marker => {
+                    (Tool::Highlighter, sanitize_width(brush.marker_options.stroke_width))
+                }
+                BrushStyle::Solid => (Tool::Brush, sanitize_width(brush.solid_options.stroke_width)),
+                BrushStyle::Textured => {
+                    (Tool::Brush, sanitize_width(brush.textured_options.stroke_width))
+                }
             }
         }
-        PenStyle::Eraser => Tool::Eraser,
-        PenStyle::Selector => Tool::Selector,
-        PenStyle::Shaper => Tool::Shaper,
-        PenStyle::Typewriter => Tool::Typewriter,
-        PenStyle::Tools => Tool::Brush,
+        PenStyle::Eraser => {
+            let width = canvas
+                .root()
+                .and_downcast::<RnAppWindow>()
+                .map_or(0.0, |w| {
+                    let config = w.engine_config();
+                    let guard = config.read();
+                    sanitize_width(guard.pens_config.eraser_config.width)
+                });
+            (Tool::Eraser, width)
+        }
+        PenStyle::Selector => (Tool::Selector, 0.0),
+        PenStyle::Shaper => {
+            let width = canvas
+                .root()
+                .and_downcast::<RnAppWindow>()
+                .map_or(0.0, |w| {
+                    let config = w.engine_config();
+                    let guard = config.read();
+                    let shaper = &guard.pens_config.shaper_config;
+                    match shaper.style {
+                        ShaperStyle::Smooth => sanitize_width(shaper.smooth_options.stroke_width),
+                        ShaperStyle::Rough => sanitize_width(shaper.rough_options.stroke_width),
+                    }
+                });
+            (Tool::Shaper, width)
+        }
+        PenStyle::Typewriter => (Tool::Typewriter, 0.0),
+        PenStyle::Tools => (Tool::Brush, 0.0),
     }
 }
 

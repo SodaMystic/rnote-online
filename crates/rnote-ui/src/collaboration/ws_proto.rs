@@ -177,6 +177,7 @@ pub(crate) enum LiveFrame {
         tool: Tool,
         x: f64,
         y: f64,
+        width: f32,
     },
     Hide,
     InkBegin {
@@ -339,12 +340,18 @@ pub(crate) fn quantize10(value: f64) -> i64 {
     (value * 10.0).round() as i64
 }
 
-pub(crate) fn encode_cursor(tool: Tool, x: f64, y: f64) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(18);
+pub(crate) fn encode_cursor(tool: Tool, x: f64, y: f64, width: f32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(22);
     buf.push(OP_CURSOR);
     buf.push(tool.as_u8());
     buf.extend_from_slice(&x.to_le_bytes());
     buf.extend_from_slice(&y.to_le_bytes());
+    let clean_width = if width.is_finite() && width > 0.0 {
+        width.min(1e5)
+    } else {
+        0.0
+    };
+    buf.extend_from_slice(&clean_width.to_le_bytes());
     buf
 }
 
@@ -653,7 +660,18 @@ fn decode_payload(opcode: u8, r: &mut Reader<'_>) -> Result<LiveFrame> {
             let tool = Tool::from_u8(r.read_u8()?);
             let x = r.read_f64()?;
             let y = r.read_f64()?;
-            LiveFrame::Cursor { tool, x, y }
+            let width = match r.remaining() {
+                0 => 0.0,
+                4 => {
+                    let w = r.read_f32()?;
+                    if !(0.0..=1e5).contains(&w) {
+                        bail!("cursor width out of range: {w}");
+                    }
+                    w
+                }
+                other => bail!("invalid cursor trailing byte count: {other}"),
+            };
+            LiveFrame::Cursor { tool, x, y, width }
         }
         OP_HIDE => LiveFrame::Hide,
         OP_INK_BEGIN => {
@@ -811,9 +829,9 @@ mod tests {
     fn roundtrip_all_live_opcodes() {
         let peer = 42u16;
 
-        // 0x01 CURSOR
-        let c2s = encode_cursor(Tool::Eraser, 123.5, -456.25);
-        assert_eq!(c2s.len(), 18);
+        // 0x01 CURSOR (new 21B payload = 22B C->S frame)
+        let c2s = encode_cursor(Tool::Eraser, 123.5, -456.25, 24.5);
+        assert_eq!(c2s.len(), 22);
         assert_eq!(
             decode_s2c_live(&as_s2c(&c2s, peer)).unwrap(),
             (
@@ -822,6 +840,26 @@ mod tests {
                     tool: Tool::Eraser,
                     x: 123.5,
                     y: -456.25,
+                    width: 24.5,
+                }
+            )
+        );
+
+        // 0x01 CURSOR (legacy 17B payload = 18B C->S frame -> width = 0.0)
+        let mut legacy_c2s = Vec::with_capacity(18);
+        legacy_c2s.push(OP_CURSOR);
+        legacy_c2s.push(Tool::Highlighter.as_u8());
+        legacy_c2s.extend_from_slice(&12.5f64.to_le_bytes());
+        legacy_c2s.extend_from_slice(&(-44.25f64).to_le_bytes());
+        assert_eq!(
+            decode_s2c_live(&as_s2c(&legacy_c2s, peer)).unwrap(),
+            (
+                peer,
+                LiveFrame::Cursor {
+                    tool: Tool::Highlighter,
+                    x: 12.5,
+                    y: -44.25,
+                    width: 0.0,
                 }
             )
         );
@@ -1094,6 +1132,19 @@ mod tests {
         bad_cursor.extend_from_slice(&f64::NAN.to_le_bytes());
         bad_cursor.extend_from_slice(&0.0f64.to_le_bytes());
         assert!(decode_s2c_live(&bad_cursor).is_err());
+        // Invalid width / trailing bytes in CURSOR
+        for bad_w in [-1.0f32, f32::NAN, f32::INFINITY, 1e6] {
+            let mut f = vec![OP_CURSOR, 1, 0, Tool::Eraser.as_u8()];
+            f.extend_from_slice(&0.0f64.to_le_bytes());
+            f.extend_from_slice(&0.0f64.to_le_bytes());
+            f.extend_from_slice(&bad_w.to_le_bytes());
+            assert!(decode_s2c_live(&f).is_err());
+        }
+        let mut bad_len_cursor = vec![OP_CURSOR, 1, 0, Tool::Brush.as_u8()];
+        bad_len_cursor.extend_from_slice(&0.0f64.to_le_bytes());
+        bad_len_cursor.extend_from_slice(&0.0f64.to_le_bytes());
+        bad_len_cursor.extend_from_slice(&[0u8, 0u8]);
+        assert!(decode_s2c_live(&bad_len_cursor).is_err());
         // Empty stroke id
         assert!(decode_s2c_live(&[OP_INK_END, 1, 0, 0]).is_err());
         // Zero laser count

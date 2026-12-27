@@ -1247,21 +1247,12 @@ impl RnCanvas {
             return;
         }
         let radius = (doc_width * zoom * 0.5).clamp(2.0, 300.0);
-        let show_label = radius >= 8.0;
-        let label_text = if doc_width < 10.0 && (doc_width - doc_width.round()).abs() >= 0.05 {
-            format!("{doc_width:.1}")
-        } else {
-            format!("{doc_width:.0}")
-        };
-
         let pad = 4.0;
-        let right_extra = if show_label { 48.0 } else { pad };
-        let bottom_extra = if show_label { 18.0 } else { pad };
         let rect = graphene::Rect::new(
             (pos.x - radius - pad).floor() as f32,
             (pos.y - radius - pad).floor() as f32,
-            (radius * 2.0 + pad + right_extra).ceil() as f32,
-            (radius * 2.0 + pad + bottom_extra).ceil() as f32,
+            (radius * 2.0 + pad * 2.0).ceil() as f32,
+            (radius * 2.0 + pad * 2.0).ceil() as f32,
         );
         let cx = snapshot.append_cairo(&rect);
         let tau = std::f64::consts::TAU;
@@ -1331,31 +1322,6 @@ impl RnCanvas {
                 cx.set_line_width(1.2);
                 let _ = cx.stroke();
                 cx.set_dash(&[], 0.0);
-            }
-        }
-
-        if show_label {
-            cx.set_font_size(10.5);
-            if let Ok(ext) = cx.text_extents(&label_text) {
-                let pill_w = ext.x_advance() + 8.0;
-                let pill_h = 14.0;
-                let offset = radius * std::f64::consts::FRAC_1_SQRT_2;
-                let px = pos.x + offset + 3.0;
-                let py = pos.y + offset + 1.0;
-                let r = 4.0;
-                let pi = std::f64::consts::PI;
-                cx.new_sub_path();
-                cx.arc(px + pill_w - r, py + r, r, -pi * 0.5, 0.0);
-                cx.arc(px + pill_w - r, py + pill_h - r, r, 0.0, pi * 0.5);
-                cx.arc(px + r, py + pill_h - r, r, pi * 0.5, pi);
-                cx.arc(px + r, py + r, r, pi, pi * 1.5);
-                cx.close_path();
-                cx.set_source_rgba(0.08, 0.08, 0.10, 0.72);
-                let _ = cx.fill();
-
-                cx.move_to(px + 4.0, py + pill_h - 3.5);
-                cx.set_source_rgba(1.0, 1.0, 1.0, 0.92);
-                let _ = cx.show_text(&label_text);
             }
         }
     }

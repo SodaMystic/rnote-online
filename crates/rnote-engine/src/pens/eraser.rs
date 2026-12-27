@@ -4,11 +4,10 @@ use super::PenStyle;
 use super::pensconfig::eraserconfig::EraserStyle;
 use crate::engine::{EngineView, EngineViewMut};
 use crate::{DrawableOnDoc, WidgetFlags};
-use p2d::bounding_volume::{Aabb, BoundingVolume};
+use p2d::bounding_volume::Aabb;
 use piet::RenderContext;
 use rnote_compose::color;
 use rnote_compose::eventresult::{EventPropagation, EventResult};
-use rnote_compose::ext::AabbExt;
 use rnote_compose::penevent::{PenEvent, PenProgress};
 use rnote_compose::penpath::Element;
 use std::time::Instant;
@@ -193,12 +192,17 @@ impl DrawableOnDoc for Eraser {
                     .pens_config
                     .eraser_config
                     .eraser_bounds(*current_element);
+                let center = bounds.center();
+                let radius = bounds.half_extents().x.min(bounds.half_extents().y);
 
-                let fill_rect = bounds.to_kurbo_rect();
-                let outline_rect = bounds.tightened(outline_width * 0.5).to_kurbo_rect();
+                let fill_circle = kurbo::Circle::new((center.x, center.y), radius);
+                let outline_circle = kurbo::Circle::new(
+                    (center.x, center.y),
+                    (radius - outline_width * 0.5).max(0.5),
+                );
 
-                cx.fill(fill_rect, &PROXIMITY_FILL_COLOR);
-                cx.stroke(outline_rect, &OUTLINE_COLOR, outline_width);
+                cx.fill(fill_circle, &PROXIMITY_FILL_COLOR);
+                cx.stroke(outline_circle, &OUTLINE_COLOR, outline_width);
             }
             EraserState::Down(current_element) => {
                 let bounds = engine_view
@@ -206,12 +210,17 @@ impl DrawableOnDoc for Eraser {
                     .pens_config
                     .eraser_config
                     .eraser_bounds(*current_element);
+                let center = bounds.center();
+                let radius = bounds.half_extents().x.min(bounds.half_extents().y);
 
-                let fill_rect = bounds.to_kurbo_rect();
-                let outline_rect = bounds.tightened(outline_width * 0.5).to_kurbo_rect();
+                let fill_circle = kurbo::Circle::new((center.x, center.y), radius);
+                let outline_circle = kurbo::Circle::new(
+                    (center.x, center.y),
+                    (radius - outline_width * 0.5).max(0.5),
+                );
 
-                cx.fill(fill_rect, &FILL_COLOR);
-                cx.stroke(outline_rect, &OUTLINE_COLOR, outline_width);
+                cx.fill(fill_circle, &FILL_COLOR);
+                cx.stroke(outline_circle, &OUTLINE_COLOR, outline_width);
             }
         }
 

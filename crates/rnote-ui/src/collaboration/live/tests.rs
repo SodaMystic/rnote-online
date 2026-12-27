@@ -70,7 +70,7 @@ fn cancel_reset_leave_and_stale_presence_clear_overlays() {
     let old = Instant::now() - STALE;
     let overlay = live.overlays.get_mut("other").unwrap();
     overlay.activity = Some((Mode::Text, [0.; 4], old));
-    overlay.cursor = Some(cursor::Cursor::new([0., 0.], Tool::Brush, old));
+    overlay.cursor = Some(cursor::Cursor::new([0., 0.], Tool::Brush, 0.0, old));
     live.receive(reply(vec![]), "me", &state);
     let other = &live.overlays["other"];
     assert!(
@@ -138,12 +138,17 @@ fn ws_live_binary_frames_reconstruct_ink_highlighter_and_tool() {
             tool: Tool::Eraser,
             x: 10.0,
             y: 20.0,
+            width: 24.0,
         },
         &state,
     ));
     assert_eq!(
         live.overlays["other"].cursor.as_ref().unwrap().tool(),
         Tool::Eraser
+    );
+    assert_eq!(
+        live.overlays["other"].cursor.as_ref().unwrap().width(),
+        24.0
     );
 
     assert!(live.on_ws_live_frame(

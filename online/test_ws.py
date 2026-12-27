@@ -14,8 +14,10 @@ from aiohttp import WSMsgType
 from aiohttp.test_utils import TestClient, TestServer
 
 
-def pack_cursor(tool: int, x: float, y: float) -> bytes:
-    return struct.pack("<BBdd", ws_mod.OP_CURSOR, tool, x, y)
+def pack_cursor(tool: int, x: float, y: float, width: float | None = None) -> bytes:
+    if width is None:
+        return struct.pack("<BBdd", ws_mod.OP_CURSOR, tool, x, y)
+    return struct.pack("<BBddf", ws_mod.OP_CURSOR, tool, x, y, width)
 
 
 def pack_hide() -> bytes:
@@ -281,6 +283,7 @@ class WsTransportTest(unittest.IsolatedAsyncioTestCase):
 
             frames = [
                 pack_cursor(3, 12.5, -44.25),
+                pack_cursor(2, 12.5, -44.25, 24.5),
                 pack_hide(),
                 pack_ink_begin("s1", 10.0, 20.0, 128, 3.5, (10, 20, 30, 255), flags=1),
                 pack_ink_points("s1", [(15, -5, 200), (20, 10, 255)]),
@@ -298,6 +301,77 @@ class WsTransportTest(unittest.IsolatedAsyncioTestCase):
                 got = await self.recv_binary(ws_b)
                 expected = struct.pack("<BH", raw[0], pid_a) + raw[1:]
                 self.assertEqual(got, expected)
+        finally:
+            await ws_a.close()
+            await ws_b.close()
+
+    async def test_cursor_width_legacy_and_new_roundtrip_and_replay(self):
+        ws_a, _cid_a, welcome_a = await self.connect_peer()
+        ws_b, _cid_b, _welcome_b = await self.connect_peer()
+        try:
+            self.assertEqual((await self.recv_json(ws_a))["type"], "peers")
+            pid_a = welcome_a["peer_id"]
+
+            # 1. New 21B payload with positive width broadcasts verbatim and replays as 21B.
+            raw_w = pack_cursor(2, 50.25, -12.5, 24.5)
+            self.assertEqual(len(raw_w), 22)
+            await ws_a.send_bytes(raw_w)
+            got_w = await self.recv_binary(ws_b)
+            self.assertEqual(got_w, struct.pack("<BH", ws_mod.OP_CURSOR, pid_a) + raw_w[1:])
+
+            ws_c, _cid_c, _ = await self.connect_peer()
+            try:
+                replay_w = await self.recv_binary(ws_c)
+                self.assertEqual(
+                    replay_w,
+                    struct.pack("<BHBddf", ws_mod.OP_CURSOR, pid_a, 2, 50.25, -12.5, 24.5),
+                )
+            finally:
+                await ws_c.close()
+
+            # Drain peers join/leave broadcasts on B caused by C.
+            self.assertEqual((await self.recv_json(ws_b))["type"], "peers")
+            self.assertEqual((await self.recv_json(ws_b))["type"], "peers")
+
+            # 2. New 21B payload with width=0.0 broadcasts verbatim and replays as legacy 17B.
+            raw_z = pack_cursor(3, 10.0, 20.0, 0.0)
+            self.assertEqual(len(raw_z), 22)
+            await ws_a.send_bytes(raw_z)
+            got_z = await self.recv_binary(ws_b)
+            self.assertEqual(got_z, struct.pack("<BH", ws_mod.OP_CURSOR, pid_a) + raw_z[1:])
+
+            ws_d, _cid_d, _ = await self.connect_peer()
+            try:
+                replay_z = await self.recv_binary(ws_d)
+                self.assertEqual(
+                    replay_z,
+                    struct.pack("<BHBdd", ws_mod.OP_CURSOR, pid_a, 3, 10.0, 20.0),
+                )
+            finally:
+                await ws_d.close()
+
+            # Drain peers join/leave broadcasts on B caused by D.
+            self.assertEqual((await self.recv_json(ws_b))["type"], "peers")
+            self.assertEqual((await self.recv_json(ws_b))["type"], "peers")
+
+            # 3. Legacy 17B payload broadcasts verbatim and replays as 17B.
+            raw_legacy = pack_cursor(1, -5.0, 8.75)
+            self.assertEqual(len(raw_legacy), 18)
+            await ws_a.send_bytes(raw_legacy)
+            got_legacy = await self.recv_binary(ws_b)
+            self.assertEqual(
+                got_legacy, struct.pack("<BH", ws_mod.OP_CURSOR, pid_a) + raw_legacy[1:]
+            )
+
+            ws_e, _cid_e, _ = await self.connect_peer()
+            try:
+                replay_legacy = await self.recv_binary(ws_e)
+                self.assertEqual(
+                    replay_legacy,
+                    struct.pack("<BHBdd", ws_mod.OP_CURSOR, pid_a, 1, -5.0, 8.75),
+                )
+            finally:
+                await ws_e.close()
         finally:
             await ws_a.close()
             await ws_b.close()
@@ -607,6 +681,11 @@ class WsTransportTest(unittest.IsolatedAsyncioTestCase):
                 pack_cursor(0, float("inf"), 0.0),  # Inf coord
                 pack_cursor(0, 1e10, 0.0),  # out of [-1e9, 1e9]
                 pack_cursor(0, 1.0, 2.0)[:-1],  # truncated cursor
+                pack_cursor(2, 0.0, 0.0, -1.0),  # negative cursor width
+                pack_cursor(2, 0.0, 0.0, float("nan")),  # NaN cursor width
+                pack_cursor(2, 0.0, 0.0, float("inf")),  # Inf cursor width
+                pack_cursor(2, 0.0, 0.0, 1e6),  # cursor width > 1e5
+                pack_cursor(2, 0.0, 0.0, 10.0)[:-1],  # wrong cursor length (20B payload)
                 bytes([ws_mod.OP_HIDE, 0x00]),  # non-empty HIDE
                 pack_ink_begin("ok", 0.0, 0.0, 100, -1.0, (0, 0, 0, 255)),  # negative width
                 pack_ink_begin("ok", 0.0, 0.0, 100, float("nan"), (0, 0, 0, 255)),  # NaN width

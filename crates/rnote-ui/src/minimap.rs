@@ -6,7 +6,7 @@ use p2d::{
     math::Vector2,
 };
 use rnote_compose::{Color, shapes::Shapeable};
-use rnote_engine::{Document, engine::StrokeContent, ext::GdkRGBAExt, strokes::Stroke};
+use rnote_engine::{Camera, Document, engine::StrokeContent, ext::GdkRGBAExt, strokes::Stroke};
 use std::{
     cell::{Cell, RefCell},
     time::Duration,
@@ -32,6 +32,57 @@ const EDGE_MARGIN_TOP: i32 = 68;
 const EDGE_MARGIN_BOTTOM: i32 = 66;
 const EDGE_MARGIN_SIDE: i32 = 18;
 const SCROLL_SCALE_STEP: f64 = 1.12;
+const ZOOM_STEP_FACTOR: f64 = 1.25;
+const ZOOM_BAR_BOTTOM_MARGIN: i32 = 4;
+
+fn ensure_zoom_bar_css() {
+    thread_local! {
+        static REGISTERED: Cell<bool> = const { Cell::new(false) };
+    }
+    REGISTERED.with(|done| {
+        if done.get() {
+            return;
+        }
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        let provider = gtk4::CssProvider::new();
+        provider.load_from_string(
+            ".minimap-zoom-bar { \
+                 background-color: rgba(24, 24, 28, 0.72); \
+                 color: #f5f5f5; \
+                 border: 1px solid rgba(255, 255, 255, 0.16); \
+                 border-radius: 6px; \
+                 box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); \
+             } \
+             .minimap-zoom-bar button { \
+                 min-width: 0; \
+                 min-height: 0; \
+                 padding: 1px 5px; \
+                 margin: 0; \
+                 font-size: 10px; \
+                 font-weight: 600; \
+                 font-feature-settings: \"tnum\"; \
+                 color: #f5f5f5; \
+                 background: transparent; \
+                 border: none; \
+                 border-radius: 5px; \
+             } \
+             .minimap-zoom-bar button:hover { \
+                 background-color: rgba(255, 255, 255, 0.16); \
+             } \
+             .minimap-zoom-bar button:active { \
+                 background-color: rgba(255, 255, 255, 0.28); \
+             }",
+        );
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        done.set(true);
+    });
+}
 
 fn clamp_width(width: i32) -> i32 {
     if width <= 0 {
@@ -255,6 +306,10 @@ mod imp {
         pub(super) pointer_pos: Cell<Option<Vector2>>,
         pub(super) has_peer_cursors: Cell<bool>,
         pub(super) cursor_timer: RefCell<Option<glib::SourceId>>,
+        pub(super) zoom_bar: gtk4::Box,
+        pub(super) zoom_label_btn: gtk4::Button,
+        pub(super) last_zoom_pct: Cell<Option<i32>>,
+        pub(super) zoom_label_idle_queued: Cell<bool>,
     }
 
     impl Default for RnMinimap {
@@ -273,6 +328,10 @@ mod imp {
                 pointer_pos: Cell::new(None),
                 has_peer_cursors: Cell::new(false),
                 cursor_timer: RefCell::new(None),
+                zoom_bar: gtk4::Box::new(gtk4::Orientation::Horizontal, 0),
+                zoom_label_btn: gtk4::Button::with_label("100%"),
+                last_zoom_pct: Cell::new(Some(100)),
+                zoom_label_idle_queued: Cell::new(false),
             }
         }
     }
@@ -468,10 +527,54 @@ mod imp {
                 }
             ));
             map.add_controller(keys);
+
+            ensure_zoom_bar_css();
+            self.zoom_bar.add_css_class("linked");
+            self.zoom_bar.add_css_class("minimap-zoom-bar");
+            self.zoom_bar.set_cursor_from_name(Some("default"));
+
+            let zoom_out_btn = gtk4::Button::builder()
+                .label("-")
+                .tooltip_text("Уменьшить")
+                .css_classes(["flat"])
+                .focus_on_click(false)
+                .build();
+            zoom_out_btn.connect_clicked(clone!(
+                #[weak]
+                map,
+                move |_| map.step_zoom(1.0 / ZOOM_STEP_FACTOR)
+            ));
+
+            self.zoom_label_btn.set_tooltip_text(Some("Сбросить масштаб (100%)"));
+            self.zoom_label_btn.add_css_class("flat");
+            self.zoom_label_btn.set_focus_on_click(false);
+            self.zoom_label_btn.connect_clicked(clone!(
+                #[weak]
+                map,
+                move |_| map.reset_zoom()
+            ));
+
+            let zoom_in_btn = gtk4::Button::builder()
+                .label("+")
+                .tooltip_text("Увеличить")
+                .css_classes(["flat"])
+                .focus_on_click(false)
+                .build();
+            zoom_in_btn.connect_clicked(clone!(
+                #[weak]
+                map,
+                move |_| map.step_zoom(ZOOM_STEP_FACTOR)
+            ));
+
+            self.zoom_bar.append(&zoom_out_btn);
+            self.zoom_bar.append(&self.zoom_label_btn);
+            self.zoom_bar.append(&zoom_in_btn);
+            self.zoom_bar.set_parent(&*map);
         }
 
         fn dispose(&self) {
             self.obj().stop_cursor_timer();
+            self.zoom_bar.unparent();
         }
     }
 
@@ -484,6 +587,21 @@ mod imp {
                 height_for_width(width)
             };
             (size, size, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.parent_size_allocate(width, height, baseline);
+            if !self.zoom_bar.is_visible() {
+                return;
+            }
+            let (min_w, nat_w, _, _) = self.zoom_bar.measure(gtk4::Orientation::Horizontal, -1);
+            let (min_h, nat_h, _, _) = self.zoom_bar.measure(gtk4::Orientation::Vertical, nat_w);
+            let bar_w = nat_w.max(min_w).min((width - 8).max(0));
+            let bar_h = nat_h.max(min_h).min((height - 8).max(0));
+            let x = (width - bar_w) / 2;
+            let y = (height - bar_h - ZOOM_BAR_BOTTOM_MARGIN).max(0);
+            self.zoom_bar
+                .size_allocate(&gtk4::Allocation::new(x, y, bar_w, bar_h), baseline);
         }
 
         fn map(&self) {
@@ -515,6 +633,7 @@ mod imp {
             }
             let engine = canvas.engine_ref();
             let viewport = engine.camera.viewport();
+            let total_zoom = engine.camera.total_zoom();
             let document = &engine.document;
             let transform = match self.drag.get() {
                 Some(DragMode::Pan { transform, .. }) => transform,
@@ -638,6 +757,9 @@ mod imp {
             }
 
             snapshot.pop();
+
+            map.schedule_zoom_label_sync(total_zoom);
+            map.snapshot_child(&self.zoom_bar, snapshot);
         }
     }
 }
@@ -658,8 +780,78 @@ impl RnMinimap {
         imp.has_peer_cursors.set(false);
         self.end_drag(None);
         self.set_sensitive(canvas.is_some());
+        if let Some(canvas) = canvas {
+            self.sync_zoom_label(canvas.engine_ref().camera.total_zoom());
+        }
         self.queue_draw();
         self.invalidate_content();
+    }
+
+    fn sync_zoom_label(&self, total_zoom: f64) {
+        if !total_zoom.is_finite() {
+            return;
+        }
+        let pct = (total_zoom * 100.0).round() as i32;
+        let imp = self.imp();
+        if imp.last_zoom_pct.replace(Some(pct)) != Some(pct) {
+            imp.zoom_label_btn.set_label(&format!("{pct}%"));
+        }
+    }
+
+    fn schedule_zoom_label_sync(&self, total_zoom: f64) {
+        if !total_zoom.is_finite() {
+            return;
+        }
+        let pct = (total_zoom * 100.0).round() as i32;
+        let imp = self.imp();
+        if imp.last_zoom_pct.get() == Some(pct) || imp.zoom_label_idle_queued.replace(true) {
+            return;
+        }
+        let weak_map = self.downgrade();
+        glib::idle_add_local_once(move || {
+            let Some(map) = weak_map.upgrade() else {
+                return;
+            };
+            map.imp().zoom_label_idle_queued.set(false);
+            if let Some(canvas) = map.imp().canvas.upgrade() {
+                map.sync_zoom_label(canvas.engine_ref().camera.total_zoom());
+            }
+        });
+    }
+
+    fn set_canvas_zoom(&self, target_zoom: f64) {
+        let Some(canvas) = self.imp().canvas.upgrade() else {
+            return;
+        };
+        if let Some(wrapper) = canvas
+            .ancestor(RnCanvasWrapper::static_type())
+            .and_downcast::<RnCanvasWrapper>()
+        {
+            wrapper.workaround_cancel_kinetic_scrolling_for_zoom();
+        }
+        let clamped = target_zoom.clamp(Camera::ZOOM_MIN, Camera::ZOOM_MAX);
+        let flags = {
+            let mut engine = canvas.engine_mut();
+            let viewport_center = engine.camera.viewport_center();
+            let mut flags = engine.zoom_w_timeout(clamped);
+            flags |= engine.camera.set_viewport_center(viewport_center);
+            flags
+        };
+        canvas.emit_handle_widget_flags(flags);
+        self.sync_zoom_label(clamped);
+        self.queue_draw();
+    }
+
+    fn step_zoom(&self, factor: f64) {
+        let Some(canvas) = self.imp().canvas.upgrade() else {
+            return;
+        };
+        let current = canvas.engine_ref().camera.total_zoom();
+        self.set_canvas_zoom(current * factor);
+    }
+
+    fn reset_zoom(&self) {
+        self.set_canvas_zoom(Camera::ZOOM_DEFAULT);
     }
 
     pub(crate) fn invalidate_content(&self) {
@@ -728,6 +920,8 @@ impl RnMinimap {
                     return glib::ControlFlow::Break;
                 }
                 if let Some(canvas) = map.imp().canvas.upgrade() {
+                    let total_zoom = canvas.engine_ref().camera.total_zoom();
+                    map.sync_zoom_label(total_zoom);
                     let has_now = !crate::collaboration::live::peer_cursors(&canvas).is_empty();
                     let had = map.imp().has_peer_cursors.get();
                     if has_now || had {

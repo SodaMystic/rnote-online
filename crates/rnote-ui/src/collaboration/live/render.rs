@@ -527,15 +527,21 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
             {
                 offscreen_cursors.push((peer, indicator, alpha));
             } else {
+                let width = cursor.width() as f64;
+                let ring_pad = if width > 0.0 {
+                    (width * zoom * 0.5).clamp(2.0, 200.0) + 16.0
+                } else {
+                    16.0
+                };
                 let rect = doc_rect_to_surface(
                     Vector2::new(x, y),
                     Vector2::new(x, y),
                     offset,
                     zoom,
-                    16.0,
-                    16.0,
-                    260.0,
-                    44.0,
+                    ring_pad,
+                    ring_pad,
+                    ring_pad.max(260.0),
+                    ring_pad.max(44.0),
                 );
                 if let Some(clipped) = rect.intersection(&surface_bounds) {
                     merge_bounds(&mut dirty_surface, clipped);
@@ -626,7 +632,43 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
                     cx.translate(x, y);
                     cx.scale(1.0 / zoom, 1.0 / zoom);
 
-                    if tool == Tool::Eraser {
+                    let width = cursor.width() as f64;
+                    if width > 0.0 {
+                        let radius = (width * zoom * 0.5).clamp(2.0, 200.0);
+                        match tool {
+                            Tool::Eraser => {
+                                cx.new_path();
+                                cx.arc(0.0, 0.0, radius, 0.0, std::f64::consts::TAU);
+                                set_rgba(&cx, peer.rgba, 0.10 * alpha);
+                                cx.fill_preserve()?;
+                                cx.set_dash(&[4.0, 3.0], 0.0);
+                                set_rgba(&cx, peer.rgba, 0.85 * alpha);
+                                cx.set_line_width(1.5);
+                                cx.stroke()?;
+                                cx.set_dash(&[], 0.0);
+                            }
+                            Tool::Highlighter => {
+                                cx.new_path();
+                                cx.arc(0.0, 0.0, radius, 0.0, std::f64::consts::TAU);
+                                set_rgba(&cx, peer.rgba, 0.22 * alpha);
+                                cx.fill_preserve()?;
+                                set_rgba(&cx, peer.rgba, 0.75 * alpha);
+                                cx.set_line_width(1.2);
+                                cx.stroke()?;
+                            }
+                            Tool::Brush | Tool::Shaper => {
+                                cx.new_path();
+                                cx.arc(0.0, 0.0, radius, 0.0, std::f64::consts::TAU);
+                                cx.set_source_rgba(1.0, 1.0, 1.0, 0.65 * alpha);
+                                cx.set_line_width(2.4);
+                                cx.stroke_preserve()?;
+                                set_rgba(&cx, peer.rgba, 0.85 * alpha);
+                                cx.set_line_width(1.2);
+                                cx.stroke()?;
+                            }
+                            Tool::Selector | Tool::Typewriter | Tool::Laser => {}
+                        }
+                    } else if tool == Tool::Eraser {
                         cx.new_path();
                         cx.arc(0.0, 0.0, 10.0, 0.0, std::f64::consts::TAU);
                         set_rgba(&cx, peer.rgba, 0.14 * alpha);

@@ -18,6 +18,14 @@ use tracing::{debug, error, warn};
 const SETTINGS_DIR_NAME: &str = "rnote-online";
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const ONLINE_SERVER_HISTORY_LIMIT: usize = 10;
+pub(crate) const ONLINE_ROOM_HISTORY_LIMIT: usize = 15;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LocalRoomEntry {
+    pub(crate) url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LocalWorkspaceEntry {
@@ -65,6 +73,8 @@ pub(crate) struct LocalSettings {
     pub(crate) document_config_preset: Option<DocumentConfig>,
 
     online_server_history: Vec<String>,
+    #[serde(default)]
+    online_room_history: Vec<LocalRoomEntry>,
     pub(crate) online_nickname: Option<String>,
     pub(crate) online_cursor_color: Option<String>,
 
@@ -120,6 +130,7 @@ impl Default for LocalSettings {
             document_config_preset: None,
 
             online_server_history: Vec::new(),
+            online_room_history: Vec::new(),
             online_nickname: None,
             online_cursor_color: None,
 
@@ -138,6 +149,41 @@ impl LocalSettings {
         self.online_server_history.insert(0, server_url.to_owned());
         self.online_server_history
             .truncate(ONLINE_SERVER_HISTORY_LIMIT);
+        true
+    }
+
+    fn remember_online_room(&mut self, url: &str, name: Option<&str>) -> bool {
+        let url = url.trim();
+        if url.is_empty() {
+            return false;
+        }
+        let normalized_name = name.map(str::trim).filter(|s| !s.is_empty());
+        let resolved_name = match self.online_room_history.iter().position(|e| e.url == url) {
+            Some(0) => {
+                let entry = &mut self.online_room_history[0];
+                if let Some(new_name) = normalized_name
+                    && entry.name.as_deref() != Some(new_name)
+                {
+                    entry.name = Some(new_name.to_owned());
+                    return true;
+                }
+                return false;
+            }
+            Some(idx) => {
+                let prev = self.online_room_history.remove(idx);
+                normalized_name.map(str::to_owned).or(prev.name)
+            }
+            None => normalized_name.map(str::to_owned),
+        };
+        self.online_room_history.insert(
+            0,
+            LocalRoomEntry {
+                url: url.to_owned(),
+                name: resolved_name,
+            },
+        );
+        self.online_room_history
+            .truncate(ONLINE_ROOM_HISTORY_LIMIT);
         true
     }
 }
@@ -238,6 +284,19 @@ pub(crate) fn remember_online_server(server_url: &str) {
     if let Err(err) = update_local_settings(|settings| settings.remember_online_server(server_url))
     {
         warn!("Failed to persist online server history: {err:?}");
+    }
+}
+
+pub(crate) fn load_online_room_history() -> Vec<LocalRoomEntry> {
+    let Ok(path) = settings_file_path() else {
+        return Vec::new();
+    };
+    load_from_path(&path).online_room_history
+}
+
+pub(crate) fn remember_online_room(url: &str, name: Option<&str>) {
+    if let Err(err) = update_local_settings(|settings| settings.remember_online_room(url, name)) {
+        warn!("Failed to persist online room history: {err:?}");
     }
 }
 
@@ -630,5 +689,71 @@ mod tests {
         assert_eq!(loaded.minimap_width, 240);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_history_defaults_for_legacy_settings_deduplicates_updates_name_and_truncates() {
+        let mut settings: LocalSettings =
+            serde_json::from_str(r#"{"online_server_history":["https://example.org"]}"#).unwrap();
+        assert!(settings.online_room_history.is_empty());
+
+        let url = |i: usize| format!("https://example.org/rooms/room-{i:032}");
+        assert!(!settings.remember_online_room("   ", Some("Ignored")));
+
+        assert!(settings.remember_online_room(&url(0), Some("Lecture 1")));
+        assert_eq!(settings.online_room_history.len(), 1);
+        assert_eq!(
+            settings.online_room_history[0].name.as_deref(),
+            Some("Lecture 1")
+        );
+
+        // Same URL at index 0 with empty/None name is a no-op and preserves existing name.
+        assert!(!settings.remember_online_room(&url(0), None));
+        assert!(!settings.remember_online_room(&url(0), Some("   ")));
+        assert_eq!(
+            settings.online_room_history[0].name.as_deref(),
+            Some("Lecture 1")
+        );
+
+        // Same URL at index 0 with new name updates in place.
+        assert!(settings.remember_online_room(&url(0), Some("Lecture 1 (Updated)")));
+        assert_eq!(settings.online_room_history.len(), 1);
+        assert_eq!(
+            settings.online_room_history[0].name.as_deref(),
+            Some("Lecture 1 (Updated)")
+        );
+
+        // Fill past the limit; oldest entry is evicted.
+        for i in 1..=ONLINE_ROOM_HISTORY_LIMIT {
+            assert!(settings.remember_online_room(&url(i), None));
+        }
+        assert_eq!(settings.online_room_history.len(), ONLINE_ROOM_HISTORY_LIMIT);
+        assert_eq!(settings.online_room_history[0].url, url(ONLINE_ROOM_HISTORY_LIMIT));
+        assert!(
+            settings
+                .online_room_history
+                .iter()
+                .all(|e| e.url != url(0))
+        );
+
+        // Re-adding an existing entry moves it to front and updates name if non-empty.
+        let target = url(3);
+        assert!(settings.remember_online_room(&target, Some("Board 3")));
+        assert_eq!(settings.online_room_history.len(), ONLINE_ROOM_HISTORY_LIMIT);
+        assert_eq!(settings.online_room_history[0].url, target);
+        assert_eq!(
+            settings.online_room_history[0].name.as_deref(),
+            Some("Board 3")
+        );
+
+        // Re-adding another entry after it moves it back with None preserving its name.
+        let other = url(5);
+        assert!(settings.remember_online_room(&other, None));
+        assert!(settings.remember_online_room(&target, None));
+        assert_eq!(settings.online_room_history[0].url, target);
+        assert_eq!(
+            settings.online_room_history[0].name.as_deref(),
+            Some("Board 3")
+        );
     }
 }

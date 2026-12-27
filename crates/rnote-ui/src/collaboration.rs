@@ -2077,11 +2077,58 @@ async fn run_http_session(
     Ok(())
 }
 
+fn format_room_history_label(entry: &crate::localsettings::LocalRoomEntry) -> String {
+    let (host, token) = url::Url::parse(&entry.url)
+        .ok()
+        .map(|parsed| {
+            let host = match (parsed.host_str(), parsed.port()) {
+                (Some(h), Some(p)) => format!("{h}:{p}"),
+                (Some(h), None) => h.to_owned(),
+                _ => entry.url.clone(),
+            };
+            let token = entry
+                .url
+                .rsplit_once("/rooms/")
+                .map(|(_, tok)| tok)
+                .unwrap_or("");
+            (host, token)
+        })
+        .unwrap_or_else(|| {
+            let token = entry
+                .url
+                .rsplit_once("/rooms/")
+                .map(|(_, tok)| tok)
+                .unwrap_or("");
+            (entry.url.clone(), token)
+        });
+    let raw = if let Some(name) = entry
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("{name} — {host}")
+    } else {
+        let last8: String = token
+            .chars()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{host}/…/{last8}")
+    };
+    // GTK menu labels use underscores to mark keyboard mnemonics.
+    raw.replace('_', "__")
+}
+
 async fn connect_dialog(window: &RnAppWindow) {
     let Some(canvas) = window.active_tab_canvas() else {
         return;
     };
     let server_history = crate::localsettings::load_online_server_history();
+    let room_history = crate::localsettings::load_online_room_history();
     let default_nickname = crate::localsettings::load_online_nickname().unwrap_or_default();
     let default_color =
         crate::localsettings::load_online_cursor_color().and_then(|c| ws_proto::sanitize_color(&c));
@@ -2093,41 +2140,6 @@ async fn connect_dialog(window: &RnAppWindow) {
         .activates_default(true)
         .hexpand(true)
         .build();
-    let server_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    server_row.append(&entry);
-    if !server_history.is_empty() {
-        let menu = gio::Menu::new();
-        for server_url in server_history {
-            // GTK menu labels use underscores to mark keyboard mnemonics.
-            let label = server_url.replace('_', "__");
-            let item = gio::MenuItem::new(Some(&label), None);
-            item.set_action_and_target_value(
-                Some("history.select-server"),
-                Some(&server_url.to_variant()),
-            );
-            menu.append_item(&item);
-        }
-        let select_server = gio::SimpleAction::new("select-server", Some(glib::VariantTy::STRING));
-        select_server.connect_activate(glib::clone!(
-            #[weak]
-            entry,
-            move |_, target| {
-                if let Some(server_url) = target.and_then(glib::Variant::str) {
-                    entry.set_text(server_url);
-                    entry.grab_focus();
-                }
-            }
-        ));
-        let actions = gio::SimpleActionGroup::new();
-        actions.add_action(&select_server);
-        let history_button = gtk4::MenuButton::builder()
-            .label("История серверов")
-            .always_show_arrow(true)
-            .menu_model(&menu)
-            .build();
-        history_button.insert_action_group("history", Some(&actions));
-        server_row.append(&history_button);
-    }
     let default_room_name = canvas
         .output_file()
         .and_then(|file| file.basename())
@@ -2140,6 +2152,89 @@ async fn connect_dialog(window: &RnAppWindow) {
         .activates_default(true)
         .hexpand(true)
         .build();
+    let server_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    server_row.append(&entry);
+    if !room_history.is_empty() || !server_history.is_empty() {
+        let menu = gio::Menu::new();
+        let actions = gio::SimpleActionGroup::new();
+
+        if !room_history.is_empty() {
+            let rooms_section = gio::Menu::new();
+            for room in &room_history {
+                let label = format_room_history_label(room);
+                let item = gio::MenuItem::new(Some(&label), None);
+                item.set_action_and_target_value(
+                    Some("history.select-room"),
+                    Some(&room.url.to_variant()),
+                );
+                rooms_section.append_item(&item);
+            }
+            menu.append_section(Some("Недавние комнаты"), &rooms_section);
+
+            let room_lookup = Rc::new(room_history);
+            let select_room = gio::SimpleAction::new("select-room", Some(glib::VariantTy::STRING));
+            select_room.connect_activate(glib::clone!(
+                #[weak]
+                entry,
+                #[weak]
+                room_name_entry,
+                #[strong]
+                room_lookup,
+                move |_, target| {
+                    if let Some(room_url) = target.and_then(glib::Variant::str) {
+                        entry.set_text(room_url);
+                        if let Some(name) = room_lookup
+                            .iter()
+                            .find(|r| r.url == room_url)
+                            .and_then(|r| r.name.as_deref())
+                            .filter(|n| !n.trim().is_empty())
+                        {
+                            room_name_entry.set_text(name);
+                        }
+                        entry.grab_focus();
+                    }
+                }
+            ));
+            actions.add_action(&select_room);
+        }
+
+        if !server_history.is_empty() {
+            let servers_section = gio::Menu::new();
+            for server_url in &server_history {
+                // GTK menu labels use underscores to mark keyboard mnemonics.
+                let label = server_url.replace('_', "__");
+                let item = gio::MenuItem::new(Some(&label), None);
+                item.set_action_and_target_value(
+                    Some("history.select-server"),
+                    Some(&server_url.to_variant()),
+                );
+                servers_section.append_item(&item);
+            }
+            menu.append_section(Some("Недавние серверы"), &servers_section);
+
+            let select_server =
+                gio::SimpleAction::new("select-server", Some(glib::VariantTy::STRING));
+            select_server.connect_activate(glib::clone!(
+                #[weak]
+                entry,
+                move |_, target| {
+                    if let Some(server_url) = target.and_then(glib::Variant::str) {
+                        entry.set_text(server_url);
+                        entry.grab_focus();
+                    }
+                }
+            ));
+            actions.add_action(&select_server);
+        }
+
+        let history_button = gtk4::MenuButton::builder()
+            .label("История")
+            .always_show_arrow(true)
+            .menu_model(&menu)
+            .build();
+        history_button.insert_action_group("history", Some(&actions));
+        server_row.append(&history_button);
+    }
     let nickname_entry = gtk4::Entry::builder()
         .text(&default_nickname)
         .placeholder_text("Никнейм (необязательно)")
@@ -2448,6 +2543,7 @@ async fn start(
     if let Some((server_url, _)) = url.rsplit_once("/rooms/") {
         crate::localsettings::remember_online_server(server_url.trim_end_matches('/'));
     }
+    crate::localsettings::remember_online_room(&url, room_name.as_deref());
 
     let running = Rc::new(Cell::new(true));
     let state = Rc::new(RefCell::new(state));
@@ -2594,9 +2690,32 @@ async fn start(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_ROOM_NAME_LEN, sanitize_room_name, should_fallback_on_ws_not_found,
-        should_mark_unsaved_on_stop, sync_error_toast_message, validate_url,
+        MAX_ROOM_NAME_LEN, format_room_history_label, sanitize_room_name,
+        should_fallback_on_ws_not_found, should_mark_unsaved_on_stop, sync_error_toast_message,
+        validate_url,
     };
+
+    #[test]
+    fn room_history_labels_format_name_host_token_and_escape_underscores() {
+        let named = crate::localsettings::LocalRoomEntry {
+            url: "https://draw.example.org/rnote/rooms/abcdefghijklmnopqrstuvwxyz0123456789"
+                .to_owned(),
+            name: Some("Math_Notes".to_owned()),
+        };
+        assert_eq!(
+            format_room_history_label(&named),
+            "Math__Notes — draw.example.org"
+        );
+
+        let unnamed = crate::localsettings::LocalRoomEntry {
+            url: "http://127.0.0.1:8787/rooms/abcdefghijklmnopqrstuvwxyz_1234567".to_owned(),
+            name: None,
+        };
+        assert_eq!(
+            format_room_history_label(&unnamed),
+            "127.0.0.1:8787/…/__1234567"
+        );
+    }
 
     #[test]
     fn room_names_are_sanitized_consistently() {
