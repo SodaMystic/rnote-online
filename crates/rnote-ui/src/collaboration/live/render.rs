@@ -301,15 +301,16 @@ fn draw_preview(cx: &cairo::Context, preview: &Preview) -> Result<(), cairo::Err
 
     if preview.highlighter {
         cx.save()?;
-        cx.set_operator(cairo::Operator::Multiply);
-        let alpha = if preview.rgba[3] < 0.95 {
-            preview.rgba[3].clamp(0.12, 0.92)
+        cx.set_operator(cairo::Operator::Over);
+        let alpha = if preview.rgba[3] < 0.99 {
+            preview.rgba[3].clamp(0.05, 1.0)
         } else {
-            0.42
+            0.45
         };
         set_rgba(cx, preview.rgba, alpha);
         let width = preview.width.clamp(0.1, 1e5);
         if pts.len() == 1 {
+            cx.new_path();
             cx.arc(pts[0][0], pts[0][1], width / 2.0, 0.0, std::f64::consts::TAU);
             cx.fill()?;
         } else if pts.len() == 2 {
@@ -347,6 +348,7 @@ fn draw_preview(cx: &cairo::Context, preview: &Preview) -> Result<(), cairo::Err
     match pts.len() {
         1 => {
             let w = stroke_width_for_pressure(preview.width, pts[0][2]);
+            cx.new_path();
             cx.arc(pts[0][0], pts[0][1], w / 2.0, 0.0, std::f64::consts::TAU);
             cx.fill()?;
         }
@@ -435,6 +437,7 @@ fn laser(
             cx.line_to(x, y);
             cx.stroke()?;
         }
+        cx.new_path();
         cx.arc(x, y, 2.5 / zoom, 0.0, std::f64::consts::TAU);
         cx.fill()?;
         previous = Some((x, y, t));
@@ -603,6 +606,7 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
                         Mode::Select => "Выделение",
                     };
                     cx.show_text(&format!("{} · {activity}", peer.name))?;
+                    cx.new_path();
                 }
                 if !overlay.laser.is_empty() {
                     laser(&cx, &overlay.laser, peer.rgba, zoom, now)?;
@@ -623,6 +627,7 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
                     cx.scale(1.0 / zoom, 1.0 / zoom);
 
                     if tool == Tool::Eraser {
+                        cx.new_path();
                         cx.arc(0.0, 0.0, 10.0, 0.0, std::f64::consts::TAU);
                         set_rgba(&cx, peer.rgba, 0.14 * alpha);
                         cx.fill_preserve()?;
@@ -654,6 +659,7 @@ pub(crate) fn draw(canvas: &RnCanvas, snapshot: &gtk4::Snapshot) -> anyhow::Resu
                     cx.move_to(15.0, 25.0);
                     cx.set_source_rgba(1.0, 1.0, 1.0, alpha);
                     cx.show_text(&badge)?;
+                    cx.new_path();
                     cx.restore()?;
                 }
             }

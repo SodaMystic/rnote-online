@@ -375,7 +375,11 @@ impl Brush {
             .brush_config
             .style_for_current_options();
 
-        if let Some(mut stroke_color) = style.stroke_color() {
+        if !matches!(
+            engine_view.config.pens_config.brush_config.style,
+            crate::pens::pensconfig::brushconfig::BrushStyle::Marker
+        ) && let Some(mut stroke_color) = style.stroke_color()
+        {
             stroke_color.a = 1.0;
             style.set_stroke_color(stroke_color);
         }

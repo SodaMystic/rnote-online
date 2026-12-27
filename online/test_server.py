@@ -760,6 +760,99 @@ class RoomsTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(zlib.error):
                 server.decompress_gzip_limited(bad, 4096)
 
+    async def test_validate_strokes_compact_brushstroke_lineto_d1000(self):
+        def make_stroke(path):
+            return {
+                's1': {
+                    'stroke': {'brushstroke': {'path': path, 'style': {}}},
+                    'layer': {'user_layer': 0},
+                }
+            }
+
+        # Valid compact delta path passes through untouched.
+        good = make_stroke({'lineto_d1000': [-1594923, 2058428, 554, -27, 100, -1]})
+        resp = await self.client.post(
+            '/rooms', json={'protocol': 1, 'document': {}, 'strokes': good}
+        )
+        self.assertEqual(resp.status, 201)
+
+        # Invalid variants must be rejected with 400.
+        for bad_path in (
+            {'segments': [], 'lineto_d1000': [0, 0, 500]},
+            {'lineto_d1000': []},
+            {'lineto_d1000': [1, 2]},
+            {'lineto_d1000': [0.5, 0, 500]},
+            {'lineto_d1000': [True, 0, 500]},
+            {'lineto_d1000': [2_000_000_000_001, 0, 500]},
+        ):
+            with self.subTest(bad_path=bad_path):
+                resp = await self.client.post(
+                    '/rooms', json={'protocol': 1, 'document': {}, 'strokes': make_stroke(bad_path)}
+                )
+                self.assertEqual(resp.status, 400)
+
+    async def test_room_name_sanitization_snapshot_and_persistence(self):
+        import tempfile
+        import server
+
+        # Reject non-string room names with HTTP 400.
+        for bad_name in (123, True, ['note'], {'name': 'note'}):
+            with self.subTest(bad_name=bad_name):
+                resp = await self.client.post('/rooms', json={
+                    'protocol': 1, 'document': {}, 'strokes': {}, 'name': bad_name,
+                })
+                self.assertEqual(resp.status, 400)
+
+        # Empty / punctuation-only / control-only names become None and are omitted.
+        for empty_name in ('', '   ', '...', '/\\.\x00\n\t.'):
+            with self.subTest(empty_name=empty_name):
+                resp = await self.client.post('/rooms', json={
+                    'protocol': 1, 'document': {}, 'strokes': {}, 'name': empty_name,
+                })
+                self.assertEqual(resp.status, 201)
+                created = await resp.json()
+                self.assertNotIn('name', created)
+                snap = await (await self.client.get('/rooms/' + created['room'])).json()
+                self.assertNotIn('name', snap)
+
+        # Sanitization strips path separators, control chars, collapses whitespace, trims dots, truncates.
+        dirty = '  ../Math/Lecture\\1\x00\n\t  (Draft) .  '
+        self.assertEqual(server.sanitize_room_name(dirty), 'Math Lecture 1 (Draft)')
+        long_name = 'x' * 120
+        self.assertEqual(len(server.sanitize_room_name(long_name)), server.MAX_ROOM_NAME_LEN)
+        self.assertEqual(server.sanitize_room_name('a' * 79 + '.b'), 'a' * 79)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            client1 = TestClient(TestServer(make_app(state_dir=tmpdir)))
+            await client1.start_server()
+            try:
+                created_resp = await client1.post('/rooms', json={
+                    'protocol': 1,
+                    'document': {'layout': 'infinite'},
+                    'strokes': {},
+                    'name': dirty,
+                })
+                self.assertEqual(created_resp.status, 201)
+                created = await created_resp.json()
+                self.assertEqual(created['name'], 'Math Lecture 1 (Draft)')
+                room_token = created['room']
+
+                snap1 = await (await client1.get(f'/rooms/{room_token}')).json()
+                self.assertEqual(snap1['name'], 'Math Lecture 1 (Draft)')
+                # Cached snapshot preserves name on repeated GET.
+                snap1_cached = await (await client1.get(f'/rooms/{room_token}')).json()
+                self.assertEqual(snap1_cached['name'], 'Math Lecture 1 (Draft)')
+            finally:
+                await client1.close()
+
+            client2 = TestClient(TestServer(make_app(state_dir=tmpdir)))
+            await client2.start_server()
+            try:
+                snap2 = await (await client2.get(f'/rooms/{room_token}')).json()
+                self.assertEqual(snap2['name'], 'Math Lecture 1 (Draft)')
+            finally:
+                await client2.close()
+
 
 if __name__ == '__main__':
     unittest.main()

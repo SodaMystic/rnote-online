@@ -213,38 +213,42 @@ impl Engine {
 
         self.draw_document_shadow_to_gtk_snapshot(snapshot);
 
-        let (non_highlighter_keys, highlighter_keys) = self
+        let keys = self
             .store
-            .stroke_keys_as_rendered_intersecting_bounds_partitioned(viewport);
+            .stroke_keys_as_rendered_intersecting_bounds(viewport);
 
         // push clip
         snapshot.push_clip(&graphene::Rect::from_p2d_aabb(doc_bounds));
 
-        // push a single multiply blend for all highlighter strokes
-        let has_highlighters = !highlighter_keys.is_empty();
-        if has_highlighters {
-            snapshot.push_blend(gtk4::gsk::BlendMode::Multiply);
-        }
-
         self.draw_background_to_gtk_snapshot(snapshot)?;
         self.draw_format_borders_to_gtk_snapshot(snapshot)?;
 
-        // bottom image in blend (regular content)
-        for &key in non_highlighter_keys.iter() {
-            self.store.draw_stroke_key_to_gtk_snapshot(snapshot, key);
-        }
-
-        // top image in blend (highlighter layer)
-        if has_highlighters {
-            // pop blend bottom image
-            snapshot.pop();
-
-            for &key in highlighter_keys.iter() {
+        // Always composite in pure `Over` order sorted by `StrokeLayer`:
+        // Document -> Image -> Highlighter -> UserLayer.
+        // Legacy opaque highlighter strokes (a >= 0.99) stay translucent via 0.45 opacity,
+        // while new marker strokes carry their user-chosen opacity directly in `stroke_color.a`.
+        for &key in keys.iter() {
+            let is_legacy_opaque_highlighter = self
+                .store
+                .chrono_components
+                .get(key)
+                .is_some_and(|c| c.layer == crate::store::chrono_comp::StrokeLayer::Highlighter)
+                && match self.store.get_stroke_ref(key) {
+                    Some(crate::strokes::Stroke::BrushStroke(s)) => {
+                        s.style.stroke_color().is_none_or(|c| c.a >= 0.99)
+                    }
+                    Some(crate::strokes::Stroke::ShapeStroke(s)) => {
+                        s.style.stroke_color().is_none_or(|c| c.a >= 0.99)
+                    }
+                    _ => false,
+                };
+            if is_legacy_opaque_highlighter {
+                snapshot.push_opacity(0.45);
+                self.store.draw_stroke_key_to_gtk_snapshot(snapshot, key);
+                snapshot.pop();
+            } else {
                 self.store.draw_stroke_key_to_gtk_snapshot(snapshot, key);
             }
-
-            // pop blend top image
-            snapshot.pop();
         }
 
         // pop clip

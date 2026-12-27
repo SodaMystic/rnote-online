@@ -45,8 +45,8 @@ impl Ord for StrokeLayer {
         let key = |layer: &StrokeLayer| match layer {
             StrokeLayer::Document => (0_u8, 0_u32),
             StrokeLayer::Image => (1_u8, 0_u32),
-            StrokeLayer::UserLayer(layer_no) => (2_u8, *layer_no),
-            StrokeLayer::Highlighter => (3_u8, 0_u32),
+            StrokeLayer::Highlighter => (2_u8, 0_u32),
+            StrokeLayer::UserLayer(layer_no) => (3_u8, *layer_no),
         };
 
         key(self).cmp(&key(other))

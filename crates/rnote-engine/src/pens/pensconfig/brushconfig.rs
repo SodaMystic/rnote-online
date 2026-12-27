@@ -97,13 +97,19 @@ impl std::ops::DerefMut for SolidOptions {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn default_marker_opacity() -> f64 {
+    BrushConfig::MARKER_OPACITY_DEFAULT
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename = "brush_config")]
 pub struct BrushConfig {
     #[serde(rename = "builder_type")]
     pub builder_type: PenPathBuilderType,
     #[serde(rename = "style")]
     pub style: BrushStyle,
+    #[serde(rename = "marker_opacity", default = "default_marker_opacity")]
+    pub marker_opacity: f64,
     #[serde(rename = "marker_options")]
     pub marker_options: MarkerOptions,
     #[serde(rename = "solid_options")]
@@ -112,9 +118,25 @@ pub struct BrushConfig {
     pub textured_options: TexturedOptions,
 }
 
+impl Default for BrushConfig {
+    fn default() -> Self {
+        Self {
+            builder_type: PenPathBuilderType::default(),
+            style: BrushStyle::default(),
+            marker_opacity: Self::MARKER_OPACITY_DEFAULT,
+            marker_options: MarkerOptions::default(),
+            solid_options: SolidOptions::default(),
+            textured_options: TexturedOptions::default(),
+        }
+    }
+}
+
 impl BrushConfig {
     pub const STROKE_WIDTH_MIN: f64 = 0.1;
     pub const STROKE_WIDTH_MAX: f64 = 500.0;
+    pub const MARKER_OPACITY_MIN: f64 = 0.05;
+    pub const MARKER_OPACITY_MAX: f64 = 1.0;
+    pub const MARKER_OPACITY_DEFAULT: f64 = 0.45;
 
     pub(crate) fn layer_for_current_options(&self) -> StrokeLayer {
         match &self.style {
@@ -132,7 +154,18 @@ impl BrushConfig {
     pub(crate) fn style_for_current_options(&self) -> Style {
         match &self.style {
             BrushStyle::Marker => {
-                let MarkerOptions(options) = self.marker_options.clone();
+                let MarkerOptions(mut options) = self.marker_options.clone();
+                let opacity = self
+                    .marker_opacity
+                    .clamp(Self::MARKER_OPACITY_MIN, Self::MARKER_OPACITY_MAX);
+                if let Some(ref mut c) = options.stroke_color {
+                    c.a = opacity;
+                }
+                if let Some(ref mut c) = options.fill_color
+                    && c.a > 0.0
+                {
+                    c.a = opacity;
+                }
 
                 Style::Smooth(options)
             }

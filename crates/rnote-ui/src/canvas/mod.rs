@@ -14,9 +14,9 @@ use chrono::prelude::*;
 use futures::StreamExt;
 use gettextrs::gettext;
 use gtk4::{
-    Adjustment, DropTarget, EventControllerKey, EventControllerLegacy, IMMulticontext,
-    PropagationPhase, Scrollable, ScrollablePolicy, ScrolledWindow, Widget, gdk, gio, glib,
-    glib::clone, graphene, prelude::*, subclass::prelude::*,
+    Adjustment, DropTarget, EventControllerKey, EventControllerLegacy, EventControllerMotion,
+    IMMulticontext, PropagationPhase, Scrollable, ScrollablePolicy, ScrolledWindow, Widget, gdk,
+    gio, glib, glib::clone, graphene, prelude::*, subclass::prelude::*,
 };
 use notify::EventKind;
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
@@ -24,10 +24,14 @@ use notify_debouncer_full::notify;
 use once_cell::sync::Lazy;
 use p2d::bounding_volume::Aabb;
 use p2d::math::Vector2;
+use rnote_compose::Color;
 use rnote_compose::ext::AabbExt;
 use rnote_compose::penevent::PenState;
 use rnote_engine::ext::GraphenePointExt;
 use rnote_engine::ext::GrapheneRectExt;
+use rnote_engine::pens::PenStyle;
+use rnote_engine::pens::pensconfig::brushconfig::BrushStyle;
+use rnote_engine::pens::pensconfig::shaperconfig::ShaperStyle;
 use rnote_engine::{Engine, WidgetFlags};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::path::Path;
@@ -79,6 +83,7 @@ mod imp {
         pub(crate) key_controller_im_context: IMMulticontext,
         pub(crate) drop_target: DropTarget,
         pub(crate) drawing_cursor_enabled: Cell<bool>,
+        pub(crate) cursor_surface_pos: Cell<Option<Vector2>>,
         pub(crate) online_pointer_down: Cell<bool>,
 
         pub(crate) engine: RefCell<Engine>,
@@ -180,6 +185,7 @@ mod imp {
                 key_controller_im_context,
                 drop_target,
                 drawing_cursor_enabled: Cell::new(false),
+                cursor_surface_pos: Cell::new(None),
                 online_pointer_down: Cell::new(false),
 
                 engine: RefCell::new(engine),
@@ -538,6 +544,7 @@ mod imp {
                     .borrow()
                     .draw_to_gtk_snapshot(snapshot, obj.bounds())?;
                 crate::collaboration::live::draw(&obj, snapshot)?;
+                obj.draw_cursor_ring(snapshot);
 
                 // pop the clip
                 snapshot.pop();
@@ -560,6 +567,51 @@ mod imp {
                 }
             });
             obj.connect_unmap(crate::collaboration::live::blur);
+
+            // Motion controller for live tool-size cursor ring
+            let motion_controller = EventControllerMotion::builder()
+                .name("cursor_ring_motion_controller")
+                .propagation_phase(PropagationPhase::Capture)
+                .build();
+            motion_controller.connect_enter(clone!(
+                #[weak(rename_to=canvas)]
+                obj,
+                move |_, x, y| {
+                    canvas
+                        .imp()
+                        .cursor_surface_pos
+                        .set(Some(Vector2::new(x, y)));
+                    if canvas.active_cursor_ring().is_some() {
+                        canvas.queue_draw();
+                    }
+                }
+            ));
+            motion_controller.connect_motion(clone!(
+                #[weak(rename_to=canvas)]
+                obj,
+                move |_, x, y| {
+                    let prev = canvas
+                        .imp()
+                        .cursor_surface_pos
+                        .replace(Some(Vector2::new(x, y)));
+                    let moved = prev
+                        .map_or(true, |p| (p.x - x).abs() > 0.25 || (p.y - y).abs() > 0.25);
+                    if moved && canvas.active_cursor_ring().is_some() {
+                        canvas.queue_draw();
+                    }
+                }
+            ));
+            motion_controller.connect_leave(clone!(
+                #[weak(rename_to=canvas)]
+                obj,
+                move |_| {
+                    let had_pos = canvas.imp().cursor_surface_pos.replace(None).is_some();
+                    if had_pos && canvas.active_cursor_ring().is_some() {
+                        canvas.queue_draw();
+                    }
+                }
+            ));
+            obj.add_controller(motion_controller);
 
             // Pointer controller
             let pen_state = Cell::new(PenState::Up);
@@ -792,6 +844,22 @@ impl Default for RnCanvas {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CursorRing {
+    Brush {
+        width: f64,
+        color: Color,
+        is_marker: bool,
+    },
+    Eraser {
+        width: f64,
+    },
+    Shaper {
+        width: f64,
+        color: Color,
+    },
 }
 
 pub(crate) static OUTPUT_FILE_NEW_TITLE: once_cell::sync::Lazy<String> =
@@ -1096,7 +1164,7 @@ impl RnCanvas {
 
     /// The document title for display. Can be used to get a string as the basename of the existing / a new save file.
     ///
-    /// When there is no output-file, falls back to the "New document" string
+    /// When there is no output-file, falls back to the collaboration room name or the "New document" string
     pub(crate) fn doc_title_display(&self) -> String {
         self.output_file()
             .map(|f| {
@@ -1104,7 +1172,192 @@ impl RnCanvas {
                     .and_then(|t| Some(t.file_stem()?.to_string_lossy().to_string()))
                     .unwrap_or_else(|| gettext("- invalid file name -"))
             })
+            .or_else(|| crate::collaboration::room_name(self))
             .unwrap_or_else(|| OUTPUT_FILE_NEW_TITLE.to_string())
+    }
+
+    fn active_cursor_ring(&self) -> Option<CursorRing> {
+        let appwindow = self.root().and_downcast::<RnAppWindow>()?;
+        let pen_style = self.engine_ref().current_pen_style_w_override();
+        let engine_config = appwindow.engine_config();
+        let config = engine_config.read();
+        let pens_config = &config.pens_config;
+        match pen_style {
+            PenStyle::Brush => {
+                let brush = &pens_config.brush_config;
+                match brush.style {
+                    BrushStyle::Marker => {
+                        let mut color = brush.marker_options.stroke_color.unwrap_or(Color::BLACK);
+                        color.a = brush.marker_opacity.clamp(
+                            rnote_engine::pens::pensconfig::BrushConfig::MARKER_OPACITY_MIN,
+                            rnote_engine::pens::pensconfig::BrushConfig::MARKER_OPACITY_MAX,
+                        );
+                        Some(CursorRing::Brush {
+                            width: brush.marker_options.stroke_width,
+                            color,
+                            is_marker: true,
+                        })
+                    }
+                    BrushStyle::Solid => Some(CursorRing::Brush {
+                        width: brush.solid_options.stroke_width,
+                        color: brush.solid_options.stroke_color.unwrap_or(Color::BLACK),
+                        is_marker: false,
+                    }),
+                    BrushStyle::Textured => Some(CursorRing::Brush {
+                        width: brush.textured_options.stroke_width,
+                        color: brush.textured_options.stroke_color.unwrap_or(Color::BLACK),
+                        is_marker: false,
+                    }),
+                }
+            }
+            PenStyle::Eraser => Some(CursorRing::Eraser {
+                width: pens_config.eraser_config.width,
+            }),
+            PenStyle::Shaper => {
+                let shaper = &pens_config.shaper_config;
+                match shaper.style {
+                    ShaperStyle::Smooth => Some(CursorRing::Shaper {
+                        width: shaper.smooth_options.stroke_width,
+                        color: shaper.smooth_options.stroke_color.unwrap_or(Color::BLACK),
+                    }),
+                    ShaperStyle::Rough => Some(CursorRing::Shaper {
+                        width: shaper.rough_options.stroke_width,
+                        color: shaper.rough_options.stroke_color.unwrap_or(Color::BLACK),
+                    }),
+                }
+            }
+            PenStyle::Selector | PenStyle::Typewriter | PenStyle::Tools => None,
+        }
+    }
+
+    fn draw_cursor_ring(&self, snapshot: &gtk4::Snapshot) {
+        let Some(pos) = self.imp().cursor_surface_pos.get() else {
+            return;
+        };
+        let Some(ring) = self.active_cursor_ring() else {
+            return;
+        };
+        let zoom = self.engine_ref().camera.total_zoom();
+        let doc_width = match ring {
+            CursorRing::Brush { width, .. }
+            | CursorRing::Eraser { width }
+            | CursorRing::Shaper { width, .. } => width,
+        };
+        if !doc_width.is_finite() || doc_width <= 0.0 || !zoom.is_finite() || zoom <= 0.0 {
+            return;
+        }
+        let radius = (doc_width * zoom * 0.5).clamp(2.0, 300.0);
+        let show_label = radius >= 8.0;
+        let label_text = if doc_width < 10.0 && (doc_width - doc_width.round()).abs() >= 0.05 {
+            format!("{doc_width:.1}")
+        } else {
+            format!("{doc_width:.0}")
+        };
+
+        let pad = 4.0;
+        let right_extra = if show_label { 48.0 } else { pad };
+        let bottom_extra = if show_label { 18.0 } else { pad };
+        let rect = graphene::Rect::new(
+            (pos.x - radius - pad).floor() as f32,
+            (pos.y - radius - pad).floor() as f32,
+            (radius * 2.0 + pad + right_extra).ceil() as f32,
+            (radius * 2.0 + pad + bottom_extra).ceil() as f32,
+        );
+        let cx = snapshot.append_cairo(&rect);
+        let tau = std::f64::consts::TAU;
+
+        match ring {
+            CursorRing::Brush {
+                color, is_marker, ..
+            } => {
+                if is_marker {
+                    cx.new_path();
+                    cx.arc(pos.x, pos.y, radius, 0.0, tau);
+                    cx.set_source_rgba(color.r, color.g, color.b, 0.22);
+                    let _ = cx.fill();
+                }
+                // Dark outer halo for light backgrounds + contrasting inner ring for dark backgrounds.
+                cx.new_path();
+                cx.arc(pos.x, pos.y, radius + 0.75, 0.0, tau);
+                cx.set_source_rgba(0.0, 0.0, 0.0, 0.55);
+                cx.set_line_width(1.6);
+                let _ = cx.stroke();
+
+                let lum = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+                cx.new_path();
+                cx.arc(pos.x, pos.y, radius, 0.0, tau);
+                if lum < 0.25 {
+                    cx.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+                } else {
+                    cx.set_source_rgba(color.r, color.g, color.b, 0.90);
+                }
+                cx.set_line_width(1.2);
+                let _ = cx.stroke();
+            }
+            CursorRing::Shaper { color, .. } => {
+                cx.new_path();
+                cx.arc(pos.x, pos.y, radius + 0.75, 0.0, tau);
+                cx.set_source_rgba(0.0, 0.0, 0.0, 0.55);
+                cx.set_line_width(1.6);
+                let _ = cx.stroke();
+
+                let lum = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+                cx.new_path();
+                cx.arc(pos.x, pos.y, radius, 0.0, tau);
+                if lum < 0.25 {
+                    cx.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+                } else {
+                    cx.set_source_rgba(color.r, color.g, color.b, 0.90);
+                }
+                cx.set_line_width(1.2);
+                let _ = cx.stroke();
+            }
+            CursorRing::Eraser { .. } => {
+                cx.new_path();
+                cx.arc(pos.x, pos.y, radius, 0.0, tau);
+                cx.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+                let _ = cx.fill();
+
+                cx.set_dash(&[4.0, 3.0], 0.0);
+                cx.new_path();
+                cx.arc(pos.x, pos.y, radius + 0.75, 0.0, tau);
+                cx.set_source_rgba(0.0, 0.0, 0.0, 0.65);
+                cx.set_line_width(1.8);
+                let _ = cx.stroke();
+
+                cx.new_path();
+                cx.arc(pos.x, pos.y, radius, 0.0, tau);
+                cx.set_source_rgba(1.0, 1.0, 1.0, 0.92);
+                cx.set_line_width(1.2);
+                let _ = cx.stroke();
+                cx.set_dash(&[], 0.0);
+            }
+        }
+
+        if show_label {
+            cx.set_font_size(10.5);
+            if let Ok(ext) = cx.text_extents(&label_text) {
+                let pill_w = ext.x_advance() + 8.0;
+                let pill_h = 14.0;
+                let offset = radius * std::f64::consts::FRAC_1_SQRT_2;
+                let px = pos.x + offset + 3.0;
+                let py = pos.y + offset + 1.0;
+                let r = 4.0;
+                let pi = std::f64::consts::PI;
+                cx.new_sub_path();
+                cx.arc(px + pill_w - r, py + r, r, -pi * 0.5, 0.0);
+                cx.arc(px + pill_w - r, py + pill_h - r, r, 0.0, pi * 0.5);
+                cx.arc(px + r, py + pill_h - r, r, pi * 0.5, pi);
+                cx.arc(px + r, py + r, r, pi, pi * 1.5);
+                cx.close_path();
+                cx.set_source_rgba(0.08, 0.08, 0.10, 0.72);
+                let _ = cx.fill();
+
+                cx.move_to(px + 4.0, py + pill_h - 3.5);
+                cx.set_source_rgba(1.0, 1.0, 1.0, 0.92);
+                let _ = cx.show_text(&label_text);
+            }
+        }
     }
 
     /// The document folder path for display. To get the actual path, use output-file

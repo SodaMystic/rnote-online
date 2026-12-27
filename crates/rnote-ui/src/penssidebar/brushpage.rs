@@ -2,8 +2,8 @@
 use crate::{RnAppWindow, RnStrokeWidthPicker};
 use adw::prelude::*;
 use gtk4::{
-    Button, CompositeTemplate, ListBox, MenuButton, Popover, ToggleButton, Widget, glib,
-    glib::clone, subclass::prelude::*,
+    Button, CompositeTemplate, Label, ListBox, MenuButton, Popover, Scale, ToggleButton, Widget,
+    glib, glib::clone, subclass::prelude::*,
 };
 use num_traits::cast::ToPrimitive;
 use rnote_compose::builders::PenPathBuilderType;
@@ -46,6 +46,12 @@ mod imp {
         pub(crate) texturedstyle_distribution_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub(crate) stroke_width_picker: TemplateChild<RnStrokeWidthPicker>,
+        #[template_child]
+        pub(crate) marker_opacity_box: TemplateChild<gtk4::Box>,
+        #[template_child]
+        pub(crate) marker_opacity_scale: TemplateChild<Scale>,
+        #[template_child]
+        pub(crate) marker_opacity_label: TemplateChild<Label>,
     }
 
     #[glib::object_subclass]
@@ -131,16 +137,27 @@ impl RnBrushPage {
 
         match brush_style {
             BrushStyle::Marker => {
-                let stroke_width = appwindow
-                    .engine_config()
-                    .read()
-                    .pens_config
-                    .brush_config
-                    .marker_options
-                    .stroke_width;
+                let (stroke_width, marker_opacity) = {
+                    let cfg = appwindow.engine_config();
+                    let cfg = cfg.read();
+                    (
+                        cfg.pens_config.brush_config.marker_options.stroke_width,
+                        cfg.pens_config.brush_config.marker_opacity,
+                    )
+                };
                 self.imp()
                     .stroke_width_picker
                     .set_stroke_width(stroke_width);
+                let pct = (marker_opacity.clamp(
+                    BrushConfig::MARKER_OPACITY_MIN,
+                    BrushConfig::MARKER_OPACITY_MAX,
+                ) * 100.0)
+                    .round();
+                self.imp().marker_opacity_scale.set_value(pct);
+                self.imp()
+                    .marker_opacity_label
+                    .set_label(&format!("{pct:.0}%"));
+                self.imp().marker_opacity_box.set_visible(true);
             }
             BrushStyle::Solid => {
                 let stroke_width = appwindow
@@ -153,6 +170,7 @@ impl RnBrushPage {
                 self.imp()
                     .stroke_width_picker
                     .set_stroke_width(stroke_width);
+                self.imp().marker_opacity_box.set_visible(false);
             }
             BrushStyle::Textured => {
                 let stroke_width = appwindow
@@ -165,6 +183,7 @@ impl RnBrushPage {
                 self.imp()
                     .stroke_width_picker
                     .set_stroke_width(stroke_width);
+                self.imp().marker_opacity_box.set_visible(false);
             }
         }
     }
@@ -296,6 +315,30 @@ impl RnBrushPage {
                 }
             ),
         );
+
+        // Marker opacity
+        imp.marker_opacity_scale.connect_value_changed(clone!(
+            #[weak(rename_to=brushpage)]
+            self,
+            #[weak]
+            appwindow,
+            move |scale| {
+                let pct = scale.value().round().clamp(
+                    BrushConfig::MARKER_OPACITY_MIN * 100.0,
+                    BrushConfig::MARKER_OPACITY_MAX * 100.0,
+                );
+                appwindow
+                    .engine_config()
+                    .write()
+                    .pens_config
+                    .brush_config
+                    .marker_opacity = pct / 100.0;
+                brushpage
+                    .imp()
+                    .marker_opacity_label
+                    .set_label(&format!("{pct:.0}%"));
+            }
+        ));
 
         // Style
         imp.brushstyle_marker_toggle.connect_toggled(clone!(
@@ -452,18 +495,29 @@ impl RnBrushPage {
         self.set_brush_style(brush_config.style);
         self.set_buildertype(brush_config.builder_type);
 
+        let pct = (brush_config.marker_opacity.clamp(
+            BrushConfig::MARKER_OPACITY_MIN,
+            BrushConfig::MARKER_OPACITY_MAX,
+        ) * 100.0)
+            .round();
+        imp.marker_opacity_scale.set_value(pct);
+        imp.marker_opacity_label.set_label(&format!("{pct:.0}%"));
+
         match brush_config.style {
             BrushStyle::Marker => {
                 imp.stroke_width_picker
                     .set_stroke_width(brush_config.marker_options.stroke_width);
+                imp.marker_opacity_box.set_visible(true);
             }
             BrushStyle::Solid => {
                 imp.stroke_width_picker
                     .set_stroke_width(brush_config.solid_options.stroke_width);
+                imp.marker_opacity_box.set_visible(false);
             }
             BrushStyle::Textured => {
                 imp.stroke_width_picker
                     .set_stroke_width(brush_config.textured_options.stroke_width);
+                imp.marker_opacity_box.set_visible(false);
             }
         }
     }

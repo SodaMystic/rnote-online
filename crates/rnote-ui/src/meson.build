@@ -51,6 +51,7 @@ rnote_ui_sources = files(
     'canvasmenu.rs',
     'collaboration.rs',
     'collaboration/blobs.rs',
+    'collaboration/compact.rs',
     'collaboration/live.rs',
     'collaboration/live/checkpoint.rs',
     'collaboration/live/cursor.rs',

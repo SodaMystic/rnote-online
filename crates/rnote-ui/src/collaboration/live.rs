@@ -276,9 +276,33 @@ pub(super) struct Live {
     local_laser: VecDeque<(Point, Instant)>,
 }
 
+pub(crate) fn peer_cursors(canvas: &RnCanvas) -> Vec<(p2d::math::Vector2, [f64; 4], f64)> {
+    let slot = canvas.imp().online_session.borrow();
+    let Some(live) = slot.as_ref().map(|s| &s.live) else {
+        return Vec::new();
+    };
+    let now = Instant::now();
+    let mut out = Vec::new();
+    for peer in &live.peers {
+        if peer.client == live.client {
+            continue;
+        }
+        if let Some(([x, y], alpha)) = live
+            .overlays
+            .get(&peer.client)
+            .and_then(|overlay| overlay.cursor.as_ref())
+            .and_then(|cursor| cursor.sample(now))
+        {
+            out.push((p2d::math::Vector2::new(x, y), peer.rgba, alpha));
+        }
+    }
+    out
+}
+
 pub(crate) fn roster(canvas: &RnCanvas) -> Option<(String, String)> {
     let slot = canvas.imp().online_session.borrow();
-    let live = &slot.as_ref()?.live;
+    let session = slot.as_ref()?;
+    let live = &session.live;
     let mut tooltip = vec!["Удерживайте L над холстом для лазерной указки".to_owned()];
     for peer in &live.peers {
         let name = glib::markup_escape_text(&peer.name);
@@ -294,12 +318,13 @@ pub(crate) fn roster(canvas: &RnCanvas) -> Option<(String, String)> {
         };
         tooltip.push(format!("<span foreground=\"{color}\">●</span> {name}{me}"));
     }
+    let label = session.room_name.as_deref().unwrap_or("Онлайн-комната");
     let title = if live.reconnecting {
-        "Онлайн-комната · Переподключение…".into()
+        format!("{label} · Переподключение…")
     } else if live.peers.is_empty() {
-        "Онлайн-комната · Подключение…".into()
+        format!("{label} · Подключение…")
     } else {
-        format!("Онлайн-комната · Участники: {}", live.peers.len())
+        format!("{label} · Участники: {}", live.peers.len())
     };
     Some((title, tooltip.join("\n")))
 }

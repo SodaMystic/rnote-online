@@ -11,6 +11,7 @@ import secrets
 import shutil
 import sys
 import time
+import unicodedata
 import zlib
 from collections import deque
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from ws import WsRoom, make_ws_handler
 MAX_STROKES = 20_000
 MAX_ROOMS = 100
 MAX_PEERS = 32
+MAX_ROOM_NAME_LEN = 80
 MAX_STATE_BYTES = 24 * 1024 * 1024
 MAX_BLOB_BYTES = 16 * 1024 * 1024
 MAX_ROOM_BLOBS_BYTES = 128 * 1024 * 1024
@@ -95,6 +97,7 @@ class Room:
     blob_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     live: LiveRoom = field(default_factory=LiveRoom)
     ws: WsRoom = field(default_factory=WsRoom)
+    name: str | None = None
 
 
 class _PayloadTooLargeError(Exception):
@@ -198,11 +201,29 @@ def _serialize_upserts(upserts: dict) -> tuple[dict[str, bytes], dict[str, int]]
     return upsert_raw, upsert_sizes
 
 
+def sanitize_room_name(raw) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise web.HTTPBadRequest(text="Invalid room name")
+    replaced = "".join(
+        " " if (ch in ("/", "\\", "\0") or unicodedata.category(ch) == "Cc") else ch
+        for ch in raw
+    )
+    collapsed = " ".join(replaced.split())
+    trimmed = collapsed.strip(". ")
+    if not trimmed:
+        return None
+    truncated = trimmed[:MAX_ROOM_NAME_LEN].rstrip(". ")
+    return truncated or None
+
+
 def _build_snapshot_response_body(
     document_raw: bytes,
     stroke_items: list,
     revision: int,
     accept_gzip: bool,
+    name: str | None = None,
 ) -> tuple[bytes, bytes | None]:
     parts = [
         b'{"protocol":1,"document":',
@@ -217,6 +238,9 @@ def _build_snapshot_response_body(
         parts.append(val_raw)
     parts.append(b'},"revision":')
     parts.append(str(revision).encode())
+    if name is not None:
+        parts.append(b',"name":')
+        parts.append(json.dumps(name, allow_nan=False).encode())
     parts.append(b"}")
     plain = b"".join(parts)
     if len(plain) >= GZIP_MIN_BYTES and accept_gzip:
@@ -289,6 +313,21 @@ def validate_strokes(strokes):
             if isinstance(image, dict) and "blob" in image and image["blob"] is not None:
                 if not _is_valid_blob_id(image["blob"]):
                     raise web.HTTPBadRequest(text="Invalid blob id")
+        elif stroke_kind == "brushstroke":
+            path = stroke_body.get("path")
+            if isinstance(path, dict) and "lineto_d1000" in path:
+                if "segments" in path:
+                    raise web.HTTPBadRequest(text="Invalid brushstroke path")
+                deltas = path["lineto_d1000"]
+                if (
+                    not isinstance(deltas, list)
+                    or not 3 <= len(deltas) <= 300_000
+                    or len(deltas) % 3 != 0
+                ):
+                    raise web.HTTPBadRequest(text="Invalid brushstroke lineto_d1000")
+                for item in deltas:
+                    if type(item) is not int or abs(item) > 2_000_000_000_000:
+                        raise web.HTTPBadRequest(text="Invalid brushstroke lineto_d1000 value")
         layer_val = value["layer"]
         if isinstance(layer_val, str):
             if layer_val not in VALID_LAYER_STRINGS:
@@ -437,6 +476,7 @@ def _serialize_room_for_disk(
     stroke_items: list,
     revision: int,
     updated_at: float,
+    name: str | None = None,
 ) -> bytes:
     if not math.isfinite(updated_at):
         raise ValueError("Non-finite updated_at")
@@ -455,6 +495,9 @@ def _serialize_room_for_disk(
     parts.append(str(revision).encode())
     parts.append(b',"updated_at":')
     parts.append(f"{updated_at:.3f}".encode())
+    if name is not None:
+        parts.append(b',"name":')
+        parts.append(json.dumps(name, allow_nan=False).encode())
     parts.append(b"}")
     return b"".join(parts)
 
@@ -505,6 +548,8 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
             if doc_bytes + strokes_bytes > MAX_STATE_BYTES:
                 continue
             blobs, blobs_bytes = _load_room_blobs_from_dir(state_dir, token)
+            raw_name = data.get("name")
+            name = sanitize_room_name(raw_name) if isinstance(raw_name, str) else None
             age = max(0.0, now_wall - updated_at)
             rooms[token] = Room(
                 document_raw=doc_raw,
@@ -519,6 +564,7 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
                 dirty=False,
                 blobs=blobs,
                 blobs_bytes=blobs_bytes,
+                name=name,
             )
         except Exception:
             continue
@@ -538,8 +584,9 @@ async def _flush_room(
         updated_at = room.updated_at
         document_raw = room.document_raw
         stroke_items = list(room.stroke_raw.items())
+        name = room.name
         body = await asyncio.to_thread(
-            _serialize_room_for_disk, document_raw, stroke_items, revision, updated_at
+            _serialize_room_for_disk, document_raw, stroke_items, revision, updated_at, name
         )
         if rooms.get(token) is not room:
             return
@@ -627,6 +674,7 @@ async def create(request):
     data, _ = await read_json_body(request)
     if data.get("protocol") != 1:
         raise web.HTTPBadRequest(text="Unsupported protocol")
+    room_name = sanitize_room_name(data.get("name"))
     validate_strokes(data.get("strokes"))
     if not isinstance(data.get("document"), dict):
         raise web.HTTPBadRequest(text="Invalid document")
@@ -653,6 +701,7 @@ async def create(request):
         stroke_sizes=stroke_sizes,
         strokes_bytes=strokes_bytes,
         dirty=True,
+        name=room_name,
     )
     rooms[token] = room
     state_dir = request.app[STATE_DIR]
@@ -661,7 +710,10 @@ async def create(request):
             await _flush_room(state_dir, token, room, rooms)
         except OSError:
             pass
-    return await json_response(request, {"room": token, "revision": 0}, status=201)
+    resp_payload = {"room": token, "revision": 0}
+    if room.name is not None:
+        resp_payload["name"] = room.name
+    return await json_response(request, resp_payload, status=201)
 
 
 async def snapshot(request):
@@ -688,8 +740,9 @@ async def snapshot(request):
 
     document_raw = room.document_raw
     stroke_items = list(room.stroke_raw.items())
+    room_name = room.name
     plain, compressed = await asyncio.to_thread(
-        _build_snapshot_response_body, document_raw, stroke_items, revision, accept_gzip
+        _build_snapshot_response_body, document_raw, stroke_items, revision, accept_gzip, room_name
     )
     if room.revision == revision:
         room.snapshot_cache_rev = revision

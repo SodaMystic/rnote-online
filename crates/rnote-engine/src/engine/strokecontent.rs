@@ -178,23 +178,43 @@ impl StrokeContent {
             image_scale,
         )?;
 
+        let image_bounds = self.image_bounds();
         cairo_cx.save()?;
         cairo_clip_bounds(cairo_cx, bounds);
-        cairo_cx.set_operator(cairo::Operator::Multiply);
+        cairo_cx.set_operator(cairo::Operator::Over);
 
-        let image_bounds = self.image_bounds();
-        for stroke in self
-            .strokes
-            .iter()
-            .filter(|s| s.layer == StrokeLayer::Highlighter)
-        {
-            Self::draw_layered_stroke_to_cairo(
-                stroke,
-                &image_bounds,
-                cairo_cx,
-                image_scale,
-                optimize_printing,
-            )?;
+        // Render in pure `Over` order sorted by `StrokeLayer`:
+        // Document -> Image -> Highlighter -> UserLayer.
+        let mut sorted: Vec<&LayeredStroke> = self.strokes.iter().collect();
+        sorted.sort_by_key(|s| s.layer);
+
+        for stroke in sorted {
+            let is_legacy_opaque_highlighter = stroke.layer == StrokeLayer::Highlighter
+                && match stroke.stroke.as_ref() {
+                    Stroke::BrushStroke(s) => s.style.stroke_color().is_none_or(|c| c.a >= 0.99),
+                    Stroke::ShapeStroke(s) => s.style.stroke_color().is_none_or(|c| c.a >= 0.99),
+                    _ => false,
+                };
+            if is_legacy_opaque_highlighter {
+                cairo_cx.push_group();
+                Self::draw_layered_stroke_to_cairo(
+                    stroke,
+                    &image_bounds,
+                    cairo_cx,
+                    image_scale,
+                    optimize_printing,
+                )?;
+                cairo_cx.pop_group_to_source()?;
+                cairo_cx.paint_with_alpha(0.45)?;
+            } else {
+                Self::draw_layered_stroke_to_cairo(
+                    stroke,
+                    &image_bounds,
+                    cairo_cx,
+                    image_scale,
+                    optimize_printing,
+                )?;
+            }
         }
 
         cairo_cx.restore()?;
@@ -225,26 +245,6 @@ impl StrokeContent {
         }
 
         cairo_cx.restore()?;
-        cairo_cx.save()?;
-        cairo_clip_bounds(cairo_cx, bounds);
-
-        let image_bounds = self.image_bounds();
-        for stroke in self
-            .strokes
-            .iter()
-            .filter(|s| s.layer != StrokeLayer::Highlighter)
-        {
-            Self::draw_layered_stroke_to_cairo(
-                stroke,
-                &image_bounds,
-                cairo_cx,
-                image_scale,
-                optimize_printing,
-            )?;
-        }
-
-        cairo_cx.restore()?;
-
         Ok(())
     }
 

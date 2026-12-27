@@ -1,5 +1,6 @@
 //! Online rooms for the native GTK canvas. All network work runs off the UI thread.
 mod blobs;
+mod compact;
 pub(crate) mod live;
 mod ws_client;
 mod ws_proto;
@@ -38,6 +39,7 @@ const WS_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 const WS_RECONNECT_INITIAL: Duration = Duration::from_millis(200);
 const WS_RECONNECT_MAX: Duration = Duration::from_secs(3);
 const MAX_IMAGES_PER_BATCH: usize = 4;
+const MAX_ROOM_NAME_LEN: usize = 80;
 
 const TOAST_BLOB_TOO_LARGE: &str = "Не удалось отправить изображение: превышен лимит размера (16 МиБ / квота комнаты). Сеанс продолжается.";
 const TOAST_BLOBS_UNSUPPORTED: &str = "На сервере не обновлён API изображений (/blobs) — отправляю напрямую (до 24 МиБ). Обновите online/server.py для сжатия.";
@@ -48,8 +50,50 @@ const TOAST_SERVER_413: &str = "Объект не отправлен: превы
 pub(crate) struct OnlineSession {
     running: Rc<Cell<bool>>,
     url: String,
+    room_name: Option<String>,
     live: live::Live,
     state: Rc<RefCell<CollaborationState>>,
+}
+
+pub(crate) fn room_name(canvas: &RnCanvas) -> Option<String> {
+    canvas
+        .imp()
+        .online_session
+        .borrow()
+        .as_ref()
+        .and_then(|session| session.room_name.clone())
+}
+
+fn sanitize_room_name(raw: &str) -> Option<String> {
+    let replaced: String = raw
+        .chars()
+        .map(|ch| {
+            if ch == '/' || ch == '\\' || ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut trimmed = collapsed.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    if trimmed
+        .get(trimmed.len().saturating_sub(6)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".rnote"))
+    {
+        trimmed = &trimmed[..trimmed.len() - 6];
+    }
+    let trimmed = trimmed.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(MAX_ROOM_NAME_LEN).collect();
+    let final_name = truncated.trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    if final_name.is_empty() {
+        None
+    } else {
+        Some(final_name.to_owned())
+    }
 }
 
 #[derive(Serialize)]
@@ -57,11 +101,15 @@ struct CreateRoomRequest {
     protocol: u32,
     document: rnote_engine::Document,
     strokes: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct CreateRoomResponse {
     room: String,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +118,8 @@ struct Snapshot {
     document: rnote_engine::Document,
     strokes: BTreeMap<String, Value>,
     revision: u64,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -512,10 +562,12 @@ async fn hydrate_exchange_events(
     events: Vec<ExchangeEvent>,
     store: &blobs::BlobStore,
 ) -> (Vec<ExchangeEvent>, usize) {
-    let any_blob = events
-        .iter()
-        .any(|ev| ev.upserts.values().any(blobs::has_blob_ref));
-    if !any_blob {
+    let any_work = events.iter().any(|ev| {
+        ev.upserts
+            .values()
+            .any(|v| blobs::has_blob_ref(v) || compact::has_compact_path(v))
+    });
+    if !any_work {
         return (events, 0);
     }
     let mut out = Vec::with_capacity(events.len());
@@ -530,6 +582,11 @@ async fn hydrate_exchange_events(
             )
             .await;
             ev.upserts = hydrated;
+            total_skipped += skipped;
+        }
+        if ev.upserts.values().any(compact::has_compact_path) {
+            let (expanded, skipped) = compact::expand_upserts_async(ev.upserts).await;
+            ev.upserts = expanded;
             total_skipped += skipped;
         }
         out.push(ev);
@@ -932,13 +989,21 @@ async fn prepare_outgoing_batch(
                 ctx.requeue_front_image_ids(&image_ids);
                 image_ids.clear();
                 let non_image_arc = Arc::new(non_images);
-                (non_image_arc.clone(), non_image_arc, Vec::new())
+                let wire_arc = if non_image_arc.values().any(compact::has_expandable_segments) {
+                    let mut wire = (*non_image_arc).clone();
+                    compact::compact_upserts(&mut wire);
+                    Arc::new(wire)
+                } else {
+                    non_image_arc.clone()
+                };
+                (non_image_arc, wire_arc, Vec::new())
             } else {
                 let non_image_arc = Arc::new(non_images);
                 let wire_arc = if non_image_arc.is_empty() {
                     Arc::new(prep.upserts)
                 } else {
                     let mut combined = (*non_image_arc).clone();
+                    compact::compact_upserts(&mut combined);
                     combined.extend(prep.upserts);
                     Arc::new(combined)
                 };
@@ -946,10 +1011,14 @@ async fn prepare_outgoing_batch(
             }
         } else {
             let non_image_arc = Arc::new(non_images);
-            let wire_arc = if images.is_empty() {
+            let needs_compact = non_image_arc.values().any(compact::has_expandable_segments);
+            let wire_arc = if images.is_empty() && !needs_compact {
                 non_image_arc.clone()
             } else {
                 let mut combined = (*non_image_arc).clone();
+                if needs_compact {
+                    compact::compact_upserts(&mut combined);
+                }
                 combined.extend(images);
                 Arc::new(combined)
             };
@@ -1076,10 +1145,13 @@ async fn perform_snapshot_resync(
         ctx.blobs.clone(),
     )
     .await;
-    if skipped_blobs > 0 {
+    let (hydrated_strokes, skipped_compact) =
+        compact::expand_upserts_async(hydrated_strokes).await;
+    if skipped_blobs + skipped_compact > 0 {
         tracing::warn!(
-            skipped = skipped_blobs,
-            "Skipped remote bitmapimage(s) during online room resync"
+            skipped_blobs,
+            skipped_compact,
+            "Skipped remote stroke(s) during online room resync"
         );
     }
     if !running.get() {
@@ -2056,6 +2128,18 @@ async fn connect_dialog(window: &RnAppWindow) {
         history_button.insert_action_group("history", Some(&actions));
         server_row.append(&history_button);
     }
+    let default_room_name = canvas
+        .output_file()
+        .and_then(|file| file.basename())
+        .and_then(|path| sanitize_room_name(&path.to_string_lossy()))
+        .unwrap_or_default();
+    let room_name_entry = gtk4::Entry::builder()
+        .text(&default_room_name)
+        .placeholder_text("Название комнаты / файла (необязательно)")
+        .max_length(MAX_ROOM_NAME_LEN as i32)
+        .activates_default(true)
+        .hexpand(true)
+        .build();
     let nickname_entry = gtk4::Entry::builder()
         .text(&default_nickname)
         .placeholder_text("Никнейм (необязательно)")
@@ -2161,6 +2245,7 @@ async fn connect_dialog(window: &RnAppWindow) {
         .spacing(8)
         .build();
     form.append(&server_row);
+    form.append(&room_name_entry);
     form.append(&nickname_entry);
     form.append(&color_label);
     form.append(&color_row);
@@ -2194,6 +2279,7 @@ async fn connect_dialog(window: &RnAppWindow) {
     }
     let create = response == "create";
     let input = entry.text().to_string();
+    let room_name = sanitize_room_name(&room_name_entry.text());
     let nickname = ws_proto::sanitize_nickname(&nickname_entry.text());
     let cursor_color = selected_color
         .borrow()
@@ -2202,7 +2288,16 @@ async fn connect_dialog(window: &RnAppWindow) {
     crate::localsettings::save_online_nickname(nickname.as_deref());
     crate::localsettings::save_online_cursor_color(cursor_color.as_deref());
     window.overlays().progressbar_start_pulsing();
-    let result = start(window, &canvas, &input, create, nickname, cursor_color).await;
+    let result = start(
+        window,
+        &canvas,
+        &input,
+        create,
+        room_name,
+        nickname,
+        cursor_color,
+    )
+    .await;
     match result {
         Ok(()) => window.overlays().progressbar_finish(),
         Err(error) => {
@@ -2219,6 +2314,7 @@ async fn start(
     source_canvas: &RnCanvas,
     input: &str,
     create: bool,
+    room_name: Option<String>,
     nickname: Option<String>,
     cursor_color: Option<String>,
 ) -> anyhow::Result<()> {
@@ -2229,7 +2325,7 @@ async fn start(
     let agent = build_http_agent();
     let blob_store = blobs::BlobStore::default();
     let mut state = CollaborationState::default();
-    let (canvas, url, revision, pending_initial_image_ids) = if create {
+    let (canvas, url, room_name, revision, pending_initial_image_ids) = if create {
         // Work from an isolated copy: the source note remains untouched and
         // edits made while the HTTP request is pending cannot be lost.
         let wrapper = window.new_canvas_wrapper();
@@ -2251,11 +2347,17 @@ async fn start(
                 initial_non_images.insert(id, value);
             }
         }
+        let initial_non_images = blocking::unblock(move || {
+            compact::compact_upserts(&mut initial_non_images);
+            initial_non_images
+        })
+        .await;
         let document = canvas.engine_ref().document.clone();
         let (body, raw_len) = encode_json_body(CreateRoomRequest {
             protocol: 1,
             document,
             strokes: initial_non_images,
+            name: room_name.clone(),
         })
         .await?;
         if !blobs::preflight_check_commit_size(raw_len, blobs::MAX_STATE_BYTES) {
@@ -2267,6 +2369,11 @@ async fn start(
             return Ok(());
         }
         let token = result.room;
+        let final_room_name = result
+            .name
+            .as_deref()
+            .and_then(sanitize_room_name)
+            .or(room_name);
         if token.len() < 32
             || !token
                 .bytes()
@@ -2281,7 +2388,13 @@ async fn start(
             combined_flags |= canvas.engine_mut().set_scale_factor(scale);
         }
         window.handle_widget_flags(combined_flags, &canvas);
-        (canvas, format!("{url}/rooms/{token}"), 0, initial_image_ids)
+        (
+            canvas,
+            format!("{url}/rooms/{token}"),
+            final_room_name,
+            0,
+            initial_image_ids,
+        )
     } else {
         let snapshot: Snapshot = request(agent.clone(), url.clone(), None).await?;
         if snapshot.protocol != 1 {
@@ -2294,10 +2407,13 @@ async fn start(
             blob_store.clone(),
         )
         .await;
-        if skipped_blobs > 0 {
+        let (hydrated_strokes, skipped_compact) =
+            compact::expand_upserts_async(hydrated_strokes).await;
+        if skipped_blobs + skipped_compact > 0 {
             tracing::warn!(
-                skipped = skipped_blobs,
-                "Skipped remote bitmapimage(s) while joining online room"
+                skipped_blobs,
+                skipped_compact,
+                "Skipped remote stroke(s) while joining online room"
             );
         }
         if window.application().is_none() {
@@ -2318,7 +2434,14 @@ async fn start(
             flags |= canvas.engine_mut().set_scale_factor(scale);
         }
         window.handle_widget_flags(flags, &canvas);
-        (canvas, url, snapshot.revision, VecDeque::new())
+        let final_room_name = snapshot.name.as_deref().and_then(sanitize_room_name);
+        (
+            canvas,
+            url,
+            final_room_name,
+            snapshot.revision,
+            VecDeque::new(),
+        )
     };
 
     // Keep the server base (including any reverse-proxy prefix) without the room token.
@@ -2338,6 +2461,7 @@ async fn start(
     canvas.imp().online_session.replace(Some(OnlineSession {
         running: running.clone(),
         url: url.clone(),
+        room_name,
         live: live_state,
         state: state.clone(),
     }));
@@ -2470,9 +2594,33 @@ async fn start(
 #[cfg(test)]
 mod tests {
     use super::{
-        should_fallback_on_ws_not_found, should_mark_unsaved_on_stop, sync_error_toast_message,
-        validate_url,
+        MAX_ROOM_NAME_LEN, sanitize_room_name, should_fallback_on_ws_not_found,
+        should_mark_unsaved_on_stop, sync_error_toast_message, validate_url,
     };
+
+    #[test]
+    fn room_names_are_sanitized_consistently() {
+        assert_eq!(sanitize_room_name(""), None);
+        assert_eq!(sanitize_room_name("   ...  "), None);
+        assert_eq!(sanitize_room_name("/\\.\0\n\t."), None);
+        assert_eq!(
+            sanitize_room_name("  ../Math/Lecture\\1\0\n\t  (Draft).RNOTE  "),
+            Some("Math Lecture 1 (Draft)".to_owned())
+        );
+        assert_eq!(
+            sanitize_room_name("Заметка.rnote"),
+            Some("Заметка".to_owned())
+        );
+        assert_eq!(
+            sanitize_room_name("notes.v2.rnote."),
+            Some("notes.v2".to_owned())
+        );
+        assert_eq!(
+            sanitize_room_name(&"я".repeat(100)).unwrap().chars().count(),
+            MAX_ROOM_NAME_LEN
+        );
+        assert_eq!(sanitize_room_name("Конспект"), Some("Конспект".to_owned()));
+    }
 
     #[test]
     fn server_urls_are_normalized() {

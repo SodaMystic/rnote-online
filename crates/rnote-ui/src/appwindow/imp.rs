@@ -729,7 +729,6 @@ impl RnAppWindow {
                 .set_placement(CornerType::TopRight);
 
             obj.overlays().sidebar_box().set_halign(Align::Start);
-            obj.overlays().minimap().set_halign(Align::End);
             obj.overlays()
                 .sidebar_scroller()
                 .set_placement(CornerType::TopRight);
@@ -842,7 +841,6 @@ impl RnAppWindow {
                 .set_placement(CornerType::TopLeft);
 
             obj.overlays().sidebar_box().set_halign(Align::End);
-            obj.overlays().minimap().set_halign(Align::Start);
             obj.overlays()
                 .sidebar_scroller()
                 .set_placement(CornerType::TopLeft);

@@ -67,6 +67,9 @@ pub(crate) struct LocalSettings {
     online_server_history: Vec<String>,
     pub(crate) online_nickname: Option<String>,
     pub(crate) online_cursor_color: Option<String>,
+
+    pub(crate) minimap_corner: String,
+    pub(crate) minimap_width: i32,
 }
 
 impl Default for LocalSettings {
@@ -119,6 +122,9 @@ impl Default for LocalSettings {
             online_server_history: Vec::new(),
             online_nickname: None,
             online_cursor_color: None,
+
+            minimap_corner: "bottom-right".to_owned(),
+            minimap_width: 160,
         }
     }
 }
@@ -272,6 +278,27 @@ pub(crate) fn save_online_cursor_color(color: Option<&str>) {
         true
     }) {
         warn!("Failed to persist online cursor color: {err:?}");
+    }
+}
+
+pub(crate) fn load_minimap_prefs() -> (String, i32) {
+    let Ok(path) = settings_file_path() else {
+        return ("bottom-right".to_owned(), 160);
+    };
+    let settings = load_from_path(&path);
+    (settings.minimap_corner, settings.minimap_width)
+}
+
+pub(crate) fn save_minimap_prefs(corner: &str, width: i32) {
+    if let Err(err) = update_local_settings(|settings| {
+        if settings.minimap_corner == corner && settings.minimap_width == width {
+            return false;
+        }
+        settings.minimap_corner = corner.to_owned();
+        settings.minimap_width = width;
+        true
+    }) {
+        warn!("Failed to persist minimap preferences: {err:?}");
     }
 }
 
@@ -578,5 +605,30 @@ mod tests {
         assert!(!settings.remember_online_server(&servers[1]));
         expected.rotate_right(1);
         assert_eq!(settings.online_server_history, expected);
+    }
+
+    #[test]
+    fn minimap_prefs_default_for_legacy_settings_and_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "rnote-local-settings-minimap-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        let legacy: LocalSettings = serde_json::from_str(r#"{"sidebar_show":true}"#).unwrap();
+        assert_eq!(legacy.minimap_corner, "bottom-right");
+        assert_eq!(legacy.minimap_width, 160);
+
+        let s = LocalSettings {
+            minimap_corner: "top-left".to_owned(),
+            minimap_width: 240,
+            ..Default::default()
+        };
+        save_to_path(&path, &s).unwrap();
+        let loaded = load_from_path(&path);
+        assert_eq!(loaded.minimap_corner, "top-left");
+        assert_eq!(loaded.minimap_width, 240);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
