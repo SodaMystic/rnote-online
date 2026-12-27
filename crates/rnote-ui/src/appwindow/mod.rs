@@ -249,6 +249,10 @@ impl RnAppWindow {
         self.imp().split_view.get()
     }
 
+    pub(crate) fn ai_split_view(&self) -> adw::OverlaySplitView {
+        self.imp().ai_split_view.get()
+    }
+
     pub(crate) fn sidebar(&self) -> RnSidebar {
         self.imp().sidebar.get()
     }
@@ -294,6 +298,14 @@ impl RnAppWindow {
             self.add_initial_tab();
         }
 
+        // Initialize AI chat controller and wire collaboration event handler.
+        crate::ai::init();
+        let ai_controller = crate::ai::AiChatController::new(self);
+        self.imp()
+            .ai_split_view
+            .set_sidebar(Some(ai_controller.root()));
+        self.imp().ai_controller.replace(Some(ai_controller));
+
         // Anything that needs to be done right before showing the appwindow
 
         self.refresh_ui();
@@ -308,6 +320,10 @@ impl RnAppWindow {
 
     /// Called to close the window
     pub(crate) fn close_force(&self) {
+        if let Some(ctrl) = self.imp().ai_controller.borrow_mut().take() {
+            ctrl.cancel_streaming();
+            crate::ai::unregister_controller(&ctrl);
+        }
         for wrapper in self.get_all_tabs() {
             crate::collaboration::disconnect(&wrapper.canvas());
         }
@@ -852,6 +868,9 @@ impl RnAppWindow {
     /// Refresh the UI from the global state and from the current active tab page.
     pub(crate) fn refresh_ui(&self) {
         crate::collaboration::refresh_actions(self);
+        if let Some(ctrl) = self.imp().ai_controller.borrow().clone() {
+            ctrl.refresh_context();
+        }
         let canvas = self.active_tab_canvas();
 
         self.overlays().penssidebar().brush_page().refresh_ui(self);

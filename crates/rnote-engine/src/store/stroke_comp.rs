@@ -430,51 +430,6 @@ impl StrokeStore {
         });
     }
 
-    /// Scale the strokes with the factor.
-    ///
-    /// The strokes then need to update their rendering.
-    #[allow(dead_code)]
-    pub(crate) fn scale_strokes(&mut self, keys: &[StrokeKey], scale: Vector2) {
-        keys.iter().for_each(|&key| {
-            if let Some(stroke) = Arc::make_mut(&mut self.stroke_components)
-                .get_mut(key)
-                .map(Arc::make_mut)
-            {
-                {
-                    // rotate the stroke geometry
-                    stroke.scale(scale);
-                    self.key_tree.update_with_key(key, stroke.bounds());
-                }
-            }
-        });
-    }
-
-    /// Scale the stroke rendering images.
-    ///
-    /// The strokes then need to update their rendering.
-    #[allow(dead_code)]
-    pub(crate) fn scale_strokes_images(&mut self, keys: &[StrokeKey], scale: Vector2) {
-        keys.iter().for_each(|&key| {
-            if let Some(render_comp) = self.render_components.get_mut(key) {
-                render_comp.state = RenderCompState::Dirty;
-
-                for image in render_comp.images.iter_mut() {
-                    image.scale(scale);
-                }
-
-                #[cfg(feature = "ui")]
-                match crate::Image::images_to_rendernodes(&render_comp.images) {
-                    Ok(rendernodes) => {
-                        render_comp.rendernodes = rendernodes;
-                    }
-                    Err(e) => error!(
-                        "Generating rendernodes from images failed while scaling stroke images, Err: {e:?}"
-                    ),
-                }
-            }
-        });
-    }
-
     /// Scale the strokes with a pivot as the scaling origin.
     ///
     /// The strokes then need to update their rendering.

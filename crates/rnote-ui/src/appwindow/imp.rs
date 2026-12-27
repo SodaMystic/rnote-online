@@ -49,11 +49,15 @@ pub(crate) struct RnAppWindow {
     #[template_child]
     pub(crate) split_view: TemplateChild<adw::OverlaySplitView>,
     #[template_child]
+    pub(crate) ai_split_view: TemplateChild<adw::OverlaySplitView>,
+    #[template_child]
     pub(crate) sidebar: TemplateChild<RnSidebar>,
     #[template_child]
     pub(crate) tabbar: TemplateChild<adw::TabBar>,
     #[template_child]
     pub(crate) overlays: TemplateChild<RnOverlays>,
+
+    pub(crate) ai_controller: RefCell<Option<Rc<crate::ai::AiChatController>>>,
 }
 
 impl Default for RnAppWindow {
@@ -87,9 +91,12 @@ impl Default for RnAppWindow {
             overview: TemplateChild::<adw::TabOverview>::default(),
             main_header: TemplateChild::<RnMainHeader>::default(),
             split_view: TemplateChild::<adw::OverlaySplitView>::default(),
+            ai_split_view: TemplateChild::<adw::OverlaySplitView>::default(),
             sidebar: TemplateChild::<RnSidebar>::default(),
             tabbar: TemplateChild::<adw::TabBar>::default(),
             overlays: TemplateChild::<RnOverlays>::default(),
+
+            ai_controller: RefCell::new(None),
         }
     }
 }
@@ -145,10 +152,15 @@ impl ObjectImpl for RnAppWindow {
         self.setup_input();
         self.setup_overview();
         self.setup_split_view();
+        self.setup_ai_split_view();
         self.setup_tabbar();
     }
 
     fn dispose(&self) {
+        if let Some(ctrl) = self.ai_controller.borrow_mut().take() {
+            ctrl.cancel_streaming();
+            crate::ai::unregister_controller(&ctrl);
+        }
         self.dispose_template();
         while let Some(child) = self.obj().first_child() {
             child.unparent();
@@ -537,6 +549,31 @@ impl RnAppWindow {
 
     fn setup_tabbar(&self) {
         self.tabbar.set_view(Some(&self.overlays.tabview()));
+    }
+
+    fn setup_ai_split_view(&self) {
+        let obj = self.obj();
+        let ai_split_view = self.ai_split_view.get();
+        let ai_chat_toggle = obj.main_header().ai_chat_toggle();
+
+        ai_chat_toggle
+            .bind_property("active", &ai_split_view, "show-sidebar")
+            .sync_create()
+            .bidirectional()
+            .build();
+
+        ai_split_view.connect_show_sidebar_notify(clone!(
+            #[weak(rename_to=appwindow)]
+            obj,
+            move |sv| {
+                if sv.shows_sidebar()
+                    && let Some(ctrl) = appwindow.imp().ai_controller.borrow().clone()
+                {
+                    ctrl.refresh_context();
+                    ctrl.focus_composer();
+                }
+            }
+        ));
     }
 
     fn setup_split_view(&self) {

@@ -145,6 +145,10 @@ pub(crate) enum ServerControl {
         peers: Vec<WsPeer>,
         #[serde(default)]
         events: Vec<ExchangeEvent>,
+        #[serde(default)]
+        chat: Vec<Value>,
+        #[serde(default)]
+        chats: Vec<Value>,
     },
     Peers {
         #[serde(default)]
@@ -169,6 +173,58 @@ pub(crate) enum ServerControl {
         message: String,
     },
     Pong,
+    #[serde(rename = "chat_message")]
+    ChatMessage {
+        #[serde(default)]
+        thread_id: Option<String>,
+        message: Value,
+    },
+    #[serde(rename = "chat_cleared")]
+    ChatCleared {
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
+    #[serde(rename = "chat_thread_created")]
+    ChatThreadCreated {
+        thread: Value,
+    },
+    #[serde(rename = "chat_thread_renamed")]
+    ChatThreadRenamed {
+        thread_id: String,
+        title: String,
+    },
+    #[serde(rename = "chat_thread_deleted")]
+    ChatThreadDeleted {
+        thread_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub(crate) enum ClientControl {
+    #[serde(rename = "chat_append")]
+    ChatAppend {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_title: Option<String>,
+        message: Value,
+    },
+    #[serde(rename = "chat_clear")]
+    ChatClear {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        owner_key: String,
+    },
+    #[serde(rename = "chat_thread_create")]
+    ChatThreadCreate { thread: Value },
+    #[serde(rename = "chat_thread_rename")]
+    ChatThreadRename { thread_id: String, title: String },
+    #[serde(rename = "chat_thread_delete")]
+    ChatThreadDelete {
+        thread_id: String,
+        owner_key: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -266,6 +322,10 @@ pub(crate) fn encode_hello(
         color,
     })
     .context("failed to serialize WS hello")
+}
+
+pub(crate) fn encode_client_control(control: &ClientControl) -> Result<String> {
+    serde_json::to_string(control).context("failed to serialize WS client control")
 }
 
 pub(crate) fn encode_commit(
@@ -1156,5 +1216,203 @@ mod tests {
         assert!(decode_server_control_gzip(&[OP_DURABLE_C2S_GZIP, 1, 2]).is_err());
         // Corrupt gzip body
         assert!(decode_server_control_gzip(&[OP_DURABLE_S2C_GZIP, 0xDE, 0xAD]).is_err());
+    }
+
+    #[test]
+    fn chat_control_frames_roundtrip() {
+        let sample_msg = serde_json::json!({
+            "id": "msg-1",
+            "author": "Alice",
+            "color": "#3584e4",
+            "text": "Привет!",
+        });
+        let sample_thread = serde_json::json!({
+            "id": "thread-1",
+            "title": "Физика",
+            "created_at": 100,
+            "updated_at": 200,
+            "messages": [sample_msg.clone()],
+        });
+
+        // Client -> Server chat_append (with & without thread metadata)
+        let append = ClientControl::ChatAppend {
+            thread_id: Some("thread-1".to_owned()),
+            thread_title: Some("Физика".to_owned()),
+            message: sample_msg.clone(),
+        };
+        let encoded_append = encode_client_control(&append).unwrap();
+        let append_json: Value = serde_json::from_str(&encoded_append).unwrap();
+        assert_eq!(append_json["type"], "chat_append");
+        assert_eq!(append_json["thread_id"], "thread-1");
+        assert_eq!(append_json["thread_title"], "Физика");
+        assert_eq!(append_json["message"], sample_msg);
+        assert_eq!(
+            serde_json::from_str::<ClientControl>(&encoded_append).unwrap(),
+            append
+        );
+
+        let append_legacy = ClientControl::ChatAppend {
+            thread_id: None,
+            thread_title: None,
+            message: sample_msg.clone(),
+        };
+        let encoded_append_legacy = encode_client_control(&append_legacy).unwrap();
+        let append_legacy_json: Value = serde_json::from_str(&encoded_append_legacy).unwrap();
+        assert!(append_legacy_json.get("thread_id").is_none());
+        assert!(append_legacy_json.get("thread_title").is_none());
+        assert_eq!(
+            serde_json::from_str::<ClientControl>(&encoded_append_legacy).unwrap(),
+            append_legacy
+        );
+
+        // Client -> Server chat_clear
+        let clear = ClientControl::ChatClear {
+            thread_id: Some("thread-1".to_owned()),
+            owner_key: "owner-xyz".to_owned(),
+        };
+        let encoded_clear = encode_client_control(&clear).unwrap();
+        let clear_json: Value = serde_json::from_str(&encoded_clear).unwrap();
+        assert_eq!(clear_json["type"], "chat_clear");
+        assert_eq!(clear_json["thread_id"], "thread-1");
+        assert_eq!(clear_json["owner_key"], "owner-xyz");
+        assert_eq!(
+            serde_json::from_str::<ClientControl>(&encoded_clear).unwrap(),
+            clear
+        );
+
+        let clear_all = ClientControl::ChatClear {
+            thread_id: None,
+            owner_key: "owner-xyz".to_owned(),
+        };
+        let encoded_clear_all = encode_client_control(&clear_all).unwrap();
+        let clear_all_json: Value = serde_json::from_str(&encoded_clear_all).unwrap();
+        assert!(clear_all_json.get("thread_id").is_none());
+        assert_eq!(
+            serde_json::from_str::<ClientControl>(&encoded_clear_all).unwrap(),
+            clear_all
+        );
+
+        // Client -> Server chat thread frames
+        for frame in [
+            ClientControl::ChatThreadCreate {
+                thread: sample_thread.clone(),
+            },
+            ClientControl::ChatThreadRename {
+                thread_id: "thread-1".to_owned(),
+                title: "Новое название".to_owned(),
+            },
+            ClientControl::ChatThreadDelete {
+                thread_id: "thread-1".to_owned(),
+                owner_key: "owner-xyz".to_owned(),
+            },
+        ] {
+            let encoded = encode_client_control(&frame).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ClientControl>(&encoded).unwrap(),
+                frame
+            );
+        }
+
+        // Server -> Client Welcome with chat & chats snapshots
+        let welcome_json = serde_json::json!({
+            "type": "welcome",
+            "peer_id": 1,
+            "revision": 4,
+            "resync": false,
+            "peers": [],
+            "events": [],
+            "chat": [sample_msg],
+            "chats": [sample_thread],
+        })
+        .to_string();
+        match decode_server_control_text(&welcome_json).unwrap() {
+            ServerControl::Welcome { chat, chats, .. } => {
+                assert_eq!(chat, vec![sample_msg.clone()]);
+                assert_eq!(chats, vec![sample_thread.clone()]);
+            }
+            _ => panic!("expected Welcome"),
+        }
+
+        // Legacy Welcome without chat or chats defaults to empty vecs
+        let legacy_welcome = r#"{"type":"welcome","peer_id":1,"revision":0}"#;
+        match decode_server_control_text(legacy_welcome).unwrap() {
+            ServerControl::Welcome { chat, chats, .. } => {
+                assert!(chat.is_empty());
+                assert!(chats.is_empty());
+            }
+            _ => panic!("expected Welcome"),
+        }
+
+        // Server -> Client chat_message (with & without thread_id)
+        let msg_frame = serde_json::json!({
+            "type": "chat_message",
+            "thread_id": "thread-1",
+            "message": sample_msg,
+        })
+        .to_string();
+        match decode_server_control_text(&msg_frame).unwrap() {
+            ServerControl::ChatMessage { thread_id, message } => {
+                assert_eq!(thread_id.as_deref(), Some("thread-1"));
+                assert_eq!(message, sample_msg);
+            }
+            _ => panic!("expected ChatMessage"),
+        }
+
+        let legacy_msg_frame = serde_json::json!({
+            "type": "chat_message",
+            "message": sample_msg,
+        })
+        .to_string();
+        match decode_server_control_text(&legacy_msg_frame).unwrap() {
+            ServerControl::ChatMessage { thread_id, message } => {
+                assert_eq!(thread_id, None);
+                assert_eq!(message, sample_msg);
+            }
+            _ => panic!("expected ChatMessage"),
+        }
+
+        // Server -> Client chat_cleared (with & without thread_id)
+        match decode_server_control_text(r#"{"type":"chat_cleared"}"#).unwrap() {
+            ServerControl::ChatCleared { thread_id } => assert_eq!(thread_id, None),
+            _ => panic!("expected ChatCleared"),
+        }
+        match decode_server_control_text(r#"{"type":"chat_cleared","thread_id":"thread-1"}"#)
+            .unwrap()
+        {
+            ServerControl::ChatCleared { thread_id } => {
+                assert_eq!(thread_id.as_deref(), Some("thread-1"));
+            }
+            _ => panic!("expected ChatCleared"),
+        }
+
+        // Server -> Client thread lifecycle frames
+        let created_frame = serde_json::json!({
+            "type": "chat_thread_created",
+            "thread": sample_thread,
+        })
+        .to_string();
+        match decode_server_control_text(&created_frame).unwrap() {
+            ServerControl::ChatThreadCreated { thread } => assert_eq!(thread, sample_thread),
+            _ => panic!("expected ChatThreadCreated"),
+        }
+        match decode_server_control_text(
+            r#"{"type":"chat_thread_renamed","thread_id":"thread-1","title":"Алгебра"}"#,
+        )
+        .unwrap()
+        {
+            ServerControl::ChatThreadRenamed { thread_id, title } => {
+                assert_eq!(thread_id, "thread-1");
+                assert_eq!(title, "Алгебра");
+            }
+            _ => panic!("expected ChatThreadRenamed"),
+        }
+        match decode_server_control_text(
+            r#"{"type":"chat_thread_deleted","thread_id":"thread-1"}"#,
+        )
+        .unwrap()
+        {
+            ServerControl::ChatThreadDeleted { thread_id } => assert_eq!(thread_id, "thread-1"),
+            _ => panic!("expected ChatThreadDeleted"),
+        }
     }
 }

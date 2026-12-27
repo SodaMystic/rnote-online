@@ -7,6 +7,7 @@
 )]
 
 // Modules
+pub(crate) mod ai;
 pub(crate) mod app;
 pub(crate) mod appmenu;
 pub(crate) mod appwindow;

@@ -296,3 +296,285 @@ toast {
     margin-left: 72px;
     margin-right: 72px;
 }
+
+/* AI Chat Sidebar */
+.ai-chat-panel {
+    background-color: @view_bg_color;
+    border-left: 1px solid @borders;
+}
+
+.ai-panel-header {
+    padding: 8px 10px;
+    border-bottom: 1px solid alpha(@borders, 0.7);
+    background-color: @headerbar_bg_color;
+}
+
+.ai-status-badge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.08);
+}
+
+.ai-status-badge.online {
+    background-color: alpha(@accent_bg_color, 0.18);
+    color: @accent_color;
+}
+
+.ai-hint-banner {
+    padding: 8px 10px;
+    border-radius: 10px;
+    background-color: alpha(@warning_bg_color, 0.14);
+    border: 1px solid alpha(@warning_color, 0.35);
+}
+
+.ai-empty-state icon {
+    color: alpha(currentColor, 0.35);
+}
+
+.ai-assistant-avatar {
+    background-color: alpha(@accent_bg_color, 0.16);
+    color: @accent_color;
+}
+
+.ai-msg-author {
+    font-weight: 600;
+    color: alpha(currentColor, 0.78);
+}
+
+.ai-msg-time {
+    color: alpha(currentColor, 0.45);
+    font-size: 11px;
+}
+
+.ai-msg-user {
+    background-color: alpha(@accent_bg_color, 0.16);
+    color: @view_fg_color;
+    border: none;
+    border-radius: 16px 16px 4px 16px;
+    padding: 9px 13px;
+}
+
+.ai-msg-assistant {
+    background-color: @card_bg_color;
+    color: @card_fg_color;
+    border: none;
+    border-radius: 4px 16px 16px 16px;
+    padding: 11px 14px;
+    box-shadow: 0 1px 2px alpha(@shade_color, 0.35), 0 0 0 1px alpha(@borders, 0.25);
+}
+
+.ai-msg-actions {
+    opacity: 0.6;
+    transition: opacity 140ms ease-out;
+}
+
+.ai-msg-row-assistant:hover .ai-msg-actions {
+    opacity: 1.0;
+}
+
+.ai-msg-meta-badge {
+    font-size: 10px;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 999px;
+    color: alpha(currentColor, 0.68);
+    background-color: alpha(currentColor, 0.08);
+}
+
+.ai-code-box {
+    background-color: alpha(currentColor, 0.05);
+    border: none;
+    border-radius: 10px;
+}
+
+.ai-code-header {
+    padding: 4px 10px;
+    border-bottom: 1px solid alpha(@borders, 0.35);
+}
+
+.ai-code-text {
+    font-size: 12px;
+}
+
+.ai-inline-btn {
+    min-height: 24px;
+    padding: 2px 7px;
+    border-radius: 8px;
+    font-size: 11px;
+}
+
+.ai-inline-toggle {
+    min-height: 28px;
+    padding: 2px 8px;
+    border-radius: 8px;
+    font-size: 12px;
+}
+
+.ai-reasoning-expander {
+    border: none;
+    border-radius: 10px;
+    padding: 5px 10px;
+    background-color: alpha(currentColor, 0.045);
+}
+
+.ai-source-chip {
+    min-height: 24px;
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    border: none;
+    background-color: alpha(@accent_bg_color, 0.12);
+    color: @accent_color;
+}
+
+.ai-source-chip:hover {
+    background-color: alpha(@accent_bg_color, 0.22);
+}
+
+.ai-composer {
+    padding: 8px 12px 12px 12px;
+    border-top: 1px solid alpha(@borders, 0.55);
+    background-color: @headerbar_bg_color;
+}
+
+.ai-composer-frame {
+    background-color: @card_bg_color;
+    border: none;
+    border-radius: 16px;
+    padding: 5px 7px;
+    box-shadow: 0 1px 3px alpha(@shade_color, 0.32), 0 0 0 1px alpha(@borders, 0.45);
+    transition: box-shadow 140ms ease-out;
+}
+
+.ai-composer-frame:focus-within {
+    box-shadow: 0 1px 4px alpha(@shade_color, 0.35), 0 0 0 2px alpha(@accent_color, 0.65);
+}
+
+.ai-composer-textview,
+.ai-composer-textview text {
+    background-color: transparent;
+}
+
+.ai-region-capture-btn {
+    min-height: 28px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    color: @accent_color;
+    background-color: alpha(@accent_bg_color, 0.16);
+    border: 1.5px dashed @accent_color;
+    border-radius: 8px;
+    box-shadow: none;
+    transition: background-color 120ms ease-out;
+}
+
+.ai-region-capture-btn:hover {
+    background-color: alpha(@accent_bg_color, 0.28);
+}
+
+.ai-region-capture-btn:checked,
+.ai-region-capture-btn:active {
+    background-color: alpha(@accent_bg_color, 0.42);
+    border-style: dashed;
+    border-color: @accent_color;
+}
+
+.ai-region-preview {
+    padding: 4px 8px;
+    border-radius: 8px;
+    background-color: alpha(@accent_bg_color, 0.10);
+    border: 1px dashed alpha(@accent_color, 0.65);
+}
+
+.ai-region-thumb {
+    border-radius: 4px;
+    border: 1px solid alpha(@borders, 0.8);
+}
+
+/* Display LaTeX math block (Obsidian-style) */
+.ai-math-block {
+    border: none;
+    border-radius: 10px;
+    background-color: transparent;
+    margin-top: 2px;
+    margin-bottom: 2px;
+}
+
+.ai-math-block:hover {
+    background-color: alpha(currentColor, 0.03);
+}
+
+.ai-math-block .ai-math-copy-btn {
+    opacity: 0.0;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px;
+    background-color: alpha(@card_bg_color, 0.85);
+    transition: opacity 140ms ease-out;
+}
+
+.ai-math-block:hover .ai-math-copy-btn,
+.ai-math-block .ai-math-copy-btn:focus-visible {
+    opacity: 0.85;
+}
+
+.ai-math-block .ai-math-copy-btn:hover {
+    opacity: 1.0;
+}
+
+/* Multi-thread chat switcher */
+.ai-thread-btn {
+    min-height: 30px;
+    padding: 2px 8px;
+    border-radius: 8px;
+    background-color: alpha(currentColor, 0.05);
+    transition: background-color 120ms ease-out;
+}
+
+.ai-thread-btn:hover {
+    background-color: alpha(currentColor, 0.09);
+}
+
+.ai-thread-btn:checked,
+.ai-thread-btn:active {
+    background-color: alpha(@accent_bg_color, 0.16);
+}
+
+.ai-thread-popover > contents {
+    padding: 6px;
+}
+
+.ai-thread-row {
+    border-radius: 8px;
+    padding: 2px;
+    transition: background-color 120ms ease-out;
+}
+
+.ai-thread-row:hover {
+    background-color: alpha(currentColor, 0.06);
+}
+
+.ai-thread-row.active {
+    background-color: alpha(@accent_bg_color, 0.14);
+}
+
+.ai-thread-row.active:hover {
+    background-color: alpha(@accent_bg_color, 0.20);
+}
+
+.ai-thread-row-btn {
+    padding: 5px 6px;
+    border-radius: 7px;
+    min-height: 28px;
+    background: transparent;
+}
+
+.ai-thread-row-btn:hover {
+    background: transparent;
+}
+
+.ai-thread-check {
+    color: @accent_color;
+}

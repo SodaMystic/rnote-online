@@ -27,6 +27,7 @@ const LIVE_INBOUND_SOFT_LIMIT: usize = 256;
 #[derive(Debug)]
 enum DurableCmd {
     Commit(Arc<EncodedWsCommit>),
+    ControlJson(String),
     Close,
 }
 
@@ -65,6 +66,13 @@ impl WsHandle {
     pub(crate) fn send_commit(&self, commit: Arc<EncodedWsCommit>) -> bool {
         self.durable_tx
             .try_send(DurableCmd::Commit(commit))
+            .is_ok()
+    }
+
+    /// Send a small JSON control frame (such as room chat append/clear) with priority over live frames.
+    pub(crate) fn send_control_json(&self, json: String) -> bool {
+        self.durable_tx
+            .try_send(DurableCmd::ControlJson(json))
             .is_ok()
     }
 
@@ -227,6 +235,7 @@ async fn run_ws_worker(
                         };
                         ws_write.send(msg).await
                     }
+                    Ok(DurableCmd::ControlJson(text)) => ws_write.send(Message::text(text)).await,
                     Ok(DurableCmd::Close) | Err(_) => {
                         closing.store(true, Ordering::Relaxed);
                         let close_fut = pin!(ws_write.send(Message::Close(None)));

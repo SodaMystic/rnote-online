@@ -10,6 +10,7 @@ use gtk4::{gdk, glib, glib::clone, subclass::prelude::*};
 use rnote_engine::{document::DocumentConfig, engine::EngineConfig, pens::PenMode};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -77,6 +78,13 @@ pub(crate) struct LocalSettings {
     online_room_history: Vec<LocalRoomEntry>,
     pub(crate) online_nickname: Option<String>,
     pub(crate) online_cursor_color: Option<String>,
+    #[serde(default)]
+    online_room_owner_keys: BTreeMap<String, String>,
+
+    #[serde(default)]
+    ai_profiles: Vec<serde_json::Value>,
+    #[serde(default)]
+    ai_active_profile_id: Option<String>,
 
     pub(crate) minimap_corner: String,
     pub(crate) minimap_width: i32,
@@ -133,6 +141,10 @@ impl Default for LocalSettings {
             online_room_history: Vec::new(),
             online_nickname: None,
             online_cursor_color: None,
+            online_room_owner_keys: BTreeMap::new(),
+
+            ai_profiles: Vec::new(),
+            ai_active_profile_id: None,
 
             minimap_corner: "bottom-right".to_owned(),
             minimap_width: 160,
@@ -407,6 +419,62 @@ pub(crate) fn save_online_cursor_color(color: Option<&str>) {
     }) {
         warn!("Failed to persist online cursor color: {err:?}");
     }
+}
+
+pub(crate) fn load_ai_profiles_raw() -> (Vec<serde_json::Value>, Option<String>) {
+    let Ok(path) = settings_file_path() else {
+        return (Vec::new(), None);
+    };
+    let settings = load_from_path(&path);
+    (settings.ai_profiles, settings.ai_active_profile_id)
+}
+
+pub(crate) fn save_ai_profiles_raw(
+    profiles: Vec<serde_json::Value>,
+    active_id: Option<String>,
+) {
+    if let Err(err) = update_local_settings(|settings| {
+        if settings.ai_profiles == profiles && settings.ai_active_profile_id == active_id {
+            return false;
+        }
+        settings.ai_profiles = profiles;
+        settings.ai_active_profile_id = active_id;
+        true
+    }) {
+        warn!("Failed to persist AI profiles: {err:?}");
+    }
+}
+
+pub(crate) fn save_online_room_owner_key(url: &str, owner_key: &str) {
+    let url = url.trim().trim_end_matches('/');
+    let owner_key = owner_key.trim();
+    if url.is_empty() || owner_key.is_empty() {
+        return;
+    }
+    if let Err(err) = update_local_settings(|settings| {
+        if settings.online_room_owner_keys.get(url).map(String::as_str) == Some(owner_key) {
+            return false;
+        }
+        settings
+            .online_room_owner_keys
+            .insert(url.to_owned(), owner_key.to_owned());
+        true
+    }) {
+        warn!("Failed to persist online room owner key: {err:?}");
+    }
+}
+
+pub(crate) fn load_online_room_owner_key(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    if url.is_empty() {
+        return None;
+    }
+    let path = settings_file_path().ok()?;
+    load_from_path(&path)
+        .online_room_owner_keys
+        .get(url)
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
 }
 
 pub(crate) fn load_minimap_prefs() -> (String, i32) {
@@ -882,6 +950,53 @@ mod tests {
         assert_eq!(dir_mode & 0o077, 0);
         assert_eq!(file_mode & 0o077, 0);
         assert_eq!(lock_mode & 0o077, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_profiles_and_room_owner_keys_default_for_legacy_settings_and_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "rnote-local-settings-ai-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        let legacy: LocalSettings = serde_json::from_str(r#"{"sidebar_show":false}"#).unwrap();
+        assert!(legacy.ai_profiles.is_empty());
+        assert!(legacy.ai_active_profile_id.is_none());
+        assert!(legacy.online_room_owner_keys.is_empty());
+
+        let profile = serde_json::json!({
+            "id": "openai-main",
+            "name": "OpenAI",
+            "api_key": "sk-test-secret",
+        });
+        let room_url = "https://example.org/rooms/abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut owner_keys = BTreeMap::new();
+        owner_keys.insert(room_url.to_owned(), "owner-secret-123".to_owned());
+
+        let s = LocalSettings {
+            ai_profiles: vec![profile.clone()],
+            ai_active_profile_id: Some("openai-main".to_owned()),
+            online_room_owner_keys: owner_keys,
+            ..Default::default()
+        };
+        save_to_path(&path, &s).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(file_mode & 0o077, 0);
+        }
+
+        let loaded = load_from_path(&path);
+        assert_eq!(loaded.ai_profiles, vec![profile]);
+        assert_eq!(loaded.ai_active_profile_id.as_deref(), Some("openai-main"));
+        assert_eq!(
+            loaded.online_room_owner_keys.get(room_url).map(String::as_str),
+            Some("owner-secret-123")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

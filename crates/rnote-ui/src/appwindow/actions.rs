@@ -52,6 +52,8 @@ impl RnAppWindow {
         self.add_action(&action_open_appmenu);
         let action_toggle_overview = gio::SimpleAction::new("toggle-overview", None);
         self.add_action(&action_toggle_overview);
+        let action_toggle_ai_chat = gio::SimpleAction::new("toggle-ai-chat", None);
+        self.add_action(&action_toggle_ai_chat);
         let action_devel_menu = gio::SimpleAction::new("devel-menu", None);
         self.add_action(&action_devel_menu);
         let action_interactive_debug = gio::SimpleAction::new("interactive-debug", None);
@@ -289,6 +291,16 @@ impl RnAppWindow {
             move |_, _| {
                 let overview = appwindow.overview();
                 overview.set_open(!overview.is_open());
+            }
+        ));
+
+        // Toggle AI Chat Sidebar
+        action_toggle_ai_chat.connect_activate(clone!(
+            #[weak(rename_to=appwindow)]
+            self,
+            move |_, _| {
+                let sv = appwindow.ai_split_view();
+                sv.set_show_sidebar(!sv.shows_sidebar());
             }
         ));
 
@@ -1203,6 +1215,7 @@ impl RnAppWindow {
         app.set_accels_for_action("win.fullscreen", &["F11"]);
         app.set_accels_for_action("win.keyboard-shortcuts", &["<Ctrl>question"]);
         app.set_accels_for_action("win.toggle-overview", &["<Ctrl><Shift>o"]);
+        app.set_accels_for_action("win.toggle-ai-chat", &["<Ctrl><Alt>a"]);
         app.set_accels_for_action("win.open-canvasmenu", &["F9"]);
         app.set_accels_for_action("win.open-appmenu", &["F10"]);
         app.set_accels_for_action("win.open-doc", &["<Ctrl>o"]);

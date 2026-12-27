@@ -644,6 +644,16 @@ class WsRoom:
         for p in targets:
             p.enqueue_frame(False, text, timeout=LIVE_SEND_TIMEOUT_SECS, live=False)
 
+    async def broadcast_json_all(self, payload: dict, dump_fn, gzip_min_bytes: int) -> None:
+        targets = [p for p in list(self.peers_by_id.values()) if not p.ws.closed]
+        if not targets:
+            return
+        raw = dump_fn(payload)
+        is_binary, encoded = await _prepare_raw_json_frame(raw, gzip_min_bytes)
+        for p in targets:
+            if not p.ws.closed and self.peers_by_id.get(p.peer_id) is p:
+                p.enqueue_frame(is_binary, encoded, timeout=DURABLE_SEND_TIMEOUT_SECS, live=False)
+
     async def _broadcast_durable_locked(
         self,
         *,
@@ -746,6 +756,7 @@ def make_ws_handler(server_mod):
         peer: WsPeer,
         data: dict,
         raw: bytes,
+        state_dir=None,
     ) -> bool:
         """Handle decoded JSON message. Returns False if the connection should close."""
         if room.ws.peers_by_id.get(peer.peer_id) is not peer:
@@ -755,6 +766,113 @@ def make_ws_handler(server_mod):
         if msg_type == "ping":
             pong = server_mod.dump_compact({"type": "pong"}).decode("utf-8")
             peer.enqueue_frame(False, pong, timeout=LIVE_SEND_TIMEOUT_SECS, live=False)
+            return True
+
+        if msg_type == "chat_thread_create":
+            raw_thread = data["thread"] if "thread" in data else data
+            try:
+                await server_mod.create_chat_thread(
+                    room,
+                    raw_thread,
+                    state_dir=state_dir,
+                    token=room_token,
+                    rooms=rooms,
+                )
+            except web.HTTPException as err:
+                await _send_error(peer, seq=None, status=err.status, message=err.text or "")
+                return err.status != 404
+            except ValueError as err:
+                await _send_error(peer, seq=None, status=400, message=str(err))
+            return True
+
+        if msg_type == "chat_thread_rename":
+            try:
+                thread = await server_mod.rename_chat_thread(
+                    room,
+                    data.get("thread_id"),
+                    data.get("title"),
+                    state_dir=state_dir,
+                    token=room_token,
+                    rooms=rooms,
+                )
+            except web.HTTPException as err:
+                await _send_error(peer, seq=None, status=err.status, message=err.text or "")
+                return err.status != 404
+            except ValueError as err:
+                await _send_error(peer, seq=None, status=400, message=str(err))
+                return True
+            if thread is None:
+                await _send_error(peer, seq=None, status=404, message="Chat thread not found")
+            return True
+
+        if msg_type == "chat_thread_delete":
+            try:
+                authorized, deleted = await server_mod.delete_chat_thread(
+                    room,
+                    data.get("thread_id"),
+                    data.get("owner_key"),
+                    state_dir=state_dir,
+                    token=room_token,
+                    rooms=rooms,
+                )
+            except web.HTTPException as err:
+                await _send_error(peer, seq=None, status=err.status, message=err.text or "")
+                return err.status != 404
+            if not authorized:
+                await _send_error(
+                    peer,
+                    seq=None,
+                    status=403,
+                    message="Only room creator can delete chat thread",
+                )
+            elif not deleted:
+                await _send_error(peer, seq=None, status=404, message="Chat thread not found")
+            return True
+
+        if msg_type == "chat_append":
+            raw_msg = data["message"] if "message" in data else data
+            thread_id = data.get("thread_id", server_mod.DEFAULT_CHAT_THREAD_ID)
+            thread_title = data.get("thread_title")
+            try:
+                await server_mod.append_chat_message(
+                    room,
+                    raw_msg,
+                    thread_id=thread_id,
+                    thread_title=thread_title,
+                    state_dir=state_dir,
+                    token=room_token,
+                    rooms=rooms,
+                )
+            except web.HTTPException as err:
+                await _send_error(peer, seq=None, status=err.status, message=err.text or "")
+                return err.status != 404
+            except ValueError as err:
+                await _send_error(peer, seq=None, status=400, message=str(err))
+            return True
+
+        if msg_type == "chat_clear":
+            try:
+                ok = await server_mod.clear_chat_messages(
+                    room,
+                    data.get("owner_key"),
+                    thread_id=data.get("thread_id"),
+                    state_dir=state_dir,
+                    token=room_token,
+                    rooms=rooms,
+                )
+            except web.HTTPException as err:
+                await _send_error(peer, seq=None, status=err.status, message=err.text or "")
+                return err.status != 404
+            except ValueError as err:
+                await _send_error(peer, seq=None, status=400, message=str(err))
+                return True
+            if not ok:
+                await _send_error(
+                    peer,
+                    seq=None,
+                    status=403,
+                    message="Only room creator can clear chat",
+                )
             return True
 
         if msg_type != "commit":
@@ -919,6 +1037,7 @@ def make_ws_handler(server_mod):
                     resync = False
                     events_raw = [entry[2] for entry in room.events if entry[0] > since]
 
+                default_chat = server_mod._default_chat_messages(room)
                 welcome_raw = (
                     b'{"type":"welcome","peer_id":'
                     + str(peer.peer_id).encode()
@@ -928,6 +1047,10 @@ def make_ws_handler(server_mod):
                     + (b"true" if resync else b"false")
                     + b',"peers":'
                     + server_mod.dump_compact(room.ws.roster())
+                    + b',"chat":'
+                    + server_mod.dump_compact(default_chat)
+                    + b',"chats":'
+                    + server_mod.dump_compact(room.chat_threads)
                     + b',"events":['
                     + b",".join(events_raw)
                     + b"]}"
@@ -940,7 +1063,7 @@ def make_ws_handler(server_mod):
                 ok = await peer.enqueue_encoded_json(
                     welcome_raw,
                     server_mod.GZIP_MIN_BYTES,
-                    offload=bool(events_raw),
+                    offload=bool(events_raw) or bool(room.chat_threads),
                     timeout=DURABLE_SEND_TIMEOUT_SECS,
                 )
                 if not ok:
@@ -988,7 +1111,15 @@ def make_ws_handler(server_mod):
                         if not isinstance(data, dict):
                             await _send_error(peer, seq=None, status=400, message="Expected an object")
                             continue
-                        keep_open = await _handle_json_message(rooms, room_token, room, peer, data, raw)
+                        keep_open = await _handle_json_message(
+                            rooms,
+                            room_token,
+                            room,
+                            peer,
+                            data,
+                            raw,
+                            state_dir=request.app[server_mod.STATE_DIR],
+                        )
                         if not keep_open:
                             break
                     elif OP_CURSOR <= opcode <= OP_ACTIVITY:
@@ -1021,7 +1152,15 @@ def make_ws_handler(server_mod):
                     if not isinstance(data, dict):
                         await _send_error(peer, seq=None, status=400, message="Expected an object")
                         continue
-                    keep_open = await _handle_json_message(rooms, room_token, room, peer, data, raw_bytes)
+                    keep_open = await _handle_json_message(
+                        rooms,
+                        room_token,
+                        room,
+                        peer,
+                        data,
+                        raw_bytes,
+                        state_dir=request.app[server_mod.STATE_DIR],
+                    )
                     if not keep_open:
                         break
 

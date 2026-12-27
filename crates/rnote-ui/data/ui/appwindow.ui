@@ -11,6 +11,13 @@
         <setter object="split_view" property="collapsed">true</setter>
       </object>
     </child>
+    <child>
+      <object class="AdwBreakpoint">
+        <condition>max-width: 820sp</condition>
+        <setter object="split_view" property="collapsed">true</setter>
+        <setter object="ai_split_view" property="collapsed">true</setter>
+      </object>
+    </child>
     <property name="content">
       <object class="AdwTabOverview" id="overview">
         <property name="enable-new-tab">true</property>
@@ -27,25 +34,35 @@
             </property>
             <!-- main view -->
             <property name="content">
-              <object class="AdwToolbarView">
-                <property name="top-bar-style">raised</property>
-                <child type="top">
-                  <object class="RnMainHeader" id="main_header">
-                  </object>
-                </child>
+              <object class="AdwOverlaySplitView" id="ai_split_view">
+                <property name="sidebar-position">end</property>
+                <property name="show-sidebar">false</property>
+                <property name="min-sidebar-width">340</property>
+                <property name="max-sidebar-width">480</property>
+                <property name="sidebar-width-fraction">0.28</property>
+                <property name="collapsed">false</property>
                 <property name="content">
-                  <object class="GtkBox">
-                    <property name="orientation">vertical</property>
-                    <child>
-                      <object class="AdwTabBar" id="tabbar">
+                  <object class="AdwToolbarView">
+                    <property name="top-bar-style">raised</property>
+                    <child type="top">
+                      <object class="RnMainHeader" id="main_header">
                       </object>
                     </child>
-                    <child>
-                      <object class="RnOverlays" id="overlays">
-                        <property name="hexpand">true</property>
-                        <property name="vexpand">true</property>
+                    <property name="content">
+                      <object class="GtkBox">
+                        <property name="orientation">vertical</property>
+                        <child>
+                          <object class="AdwTabBar" id="tabbar">
+                          </object>
+                        </child>
+                        <child>
+                          <object class="RnOverlays" id="overlays">
+                            <property name="hexpand">true</property>
+                            <property name="vexpand">true</property>
+                          </object>
+                        </child>
                       </object>
-                    </child>
+                    </property>
                   </object>
                 </property>
               </object>

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import gzip
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -19,13 +20,26 @@ from pathlib import Path
 
 from aiohttp import WSCloseCode, http_exceptions, web
 from live import MAX_BODY as LIVE_MAX_BODY
-from live import LiveRoom
+from live import LiveRoom, sanitize_color
 from ws import WsPeer, WsRoom, make_ws_handler
 
 MAX_STROKES = 20_000
 MAX_ROOMS = 100
 MAX_PEERS = 32
 MAX_ROOM_NAME_LEN = 80
+MAX_CHAT_MESSAGES = 200
+MAX_CHAT_THREADS = 50
+MAX_CHAT_BYTES = 2 * 1024 * 1024
+MAX_CHAT_TOTAL_BYTES = 4 * 1024 * 1024
+MAX_CHAT_TITLE_CHARS = 80
+DEFAULT_CHAT_THREAD_ID = "default"
+DEFAULT_CHAT_THREAD_TITLE = "Основной чат"
+DEFAULT_NEW_THREAD_TITLE = "Новый чат"
+MAX_CHAT_CONTENT_BYTES = 65536
+MAX_CHAT_REASONING_BYTES = 65536
+MAX_CHAT_SOURCES = 20
+_VALID_CHAT_ROLES = frozenset({"user", "assistant"})
+_VALID_CHAT_CONTEXT_KINDS = frozenset({"none", "selection", "document"})
 MAX_STATE_BYTES = 24 * 1024 * 1024
 MAX_BLOB_BYTES = 16 * 1024 * 1024
 MAX_ROOM_BLOBS_BYTES = 128 * 1024 * 1024
@@ -104,6 +118,10 @@ class Room:
     live: LiveRoom = field(default_factory=LiveRoom)
     ws: WsRoom = field(default_factory=WsRoom)
     name: str | None = None
+    chat_messages: list[dict] = field(default_factory=list)
+    chat_threads: list[dict] = field(default_factory=list)
+    chat_owner_hash: str | None = None
+    chat_version: int = 0
 
 
 class _BlobLruCache:
@@ -263,6 +281,465 @@ def sanitize_room_name(raw) -> str | None:
         return None
     truncated = trimmed[:MAX_ROOM_NAME_LEN].rstrip(". ")
     return truncated or None
+
+
+def _strip_control_chars(text: str) -> str:
+    return "".join(ch for ch in text if not unicodedata.category(ch).startswith("C"))
+
+
+def _is_valid_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def sanitize_chat_message(raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+
+    raw_id = raw.get("id")
+    if not isinstance(raw_id, str):
+        return None
+    msg_id = raw_id.strip()
+    if not msg_id or len(msg_id) > 128:
+        return None
+
+    role = raw.get("role")
+    if role not in _VALID_CHAT_ROLES:
+        return None
+
+    default_author = "Участник" if role == "user" else "AI"
+    raw_author = raw.get("author")
+    if raw_author is None:
+        author = default_author
+    elif isinstance(raw_author, str):
+        cleaned_author = _strip_control_chars(raw_author).strip()[:32].rstrip()
+        author = cleaned_author or default_author
+    else:
+        return None
+
+    try:
+        author_color = sanitize_color(raw.get("author_color"))
+    except ValueError:
+        author_color = None
+
+    raw_model = raw.get("model")
+    if raw_model is None:
+        model = None
+    elif isinstance(raw_model, str):
+        cleaned_model = _strip_control_chars(raw_model).strip()
+        if len(cleaned_model) > 128:
+            return None
+        model = cleaned_model or None
+    else:
+        return None
+
+    raw_context = raw.get("context_kind")
+    context_kind = raw_context if raw_context in _VALID_CHAT_CONTEXT_KINDS else "none"
+
+    content = raw.get("content")
+    if not isinstance(content, str) or len(content.encode("utf-8")) > MAX_CHAT_CONTENT_BYTES:
+        return None
+
+    raw_reasoning = raw.get("reasoning")
+    if raw_reasoning is None:
+        reasoning = None
+    elif isinstance(raw_reasoning, str):
+        if len(raw_reasoning.encode("utf-8")) > MAX_CHAT_REASONING_BYTES:
+            return None
+        reasoning = raw_reasoning or None
+    else:
+        return None
+
+    raw_sources = raw.get("sources")
+    sources: list[dict[str, str]] = []
+    if raw_sources is not None:
+        if not isinstance(raw_sources, list) or len(raw_sources) > MAX_CHAT_SOURCES:
+            return None
+        for item in raw_sources:
+            if not isinstance(item, dict):
+                return None
+            raw_url = item.get("url")
+            if not isinstance(raw_url, str):
+                return None
+            url = raw_url.strip()
+            if (
+                not url.startswith(("http://", "https://"))
+                or len(url) > 512
+                or any(unicodedata.category(ch).startswith("C") or ch.isspace() for ch in url)
+            ):
+                return None
+            raw_title = item.get("title", "")
+            if raw_title is None:
+                title = ""
+            elif isinstance(raw_title, str):
+                title = _strip_control_chars(raw_title).strip()[:120].rstrip()
+            else:
+                return None
+            sources.append({"title": title, "url": url})
+
+    raw_ts = raw.get("created_at")
+    if not isinstance(raw_ts, bool) and isinstance(raw_ts, (int, float)) and math.isfinite(raw_ts):
+        created_at = int(raw_ts)
+    else:
+        created_at = int(time.time())
+
+    return {
+        "id": msg_id,
+        "role": role,
+        "author": author,
+        "author_color": author_color,
+        "model": model,
+        "context_kind": context_kind,
+        "content": content,
+        "reasoning": reasoning,
+        "sources": sources,
+        "created_at": created_at,
+    }
+
+
+def _sanitize_timestamp(raw_ts: object, default: int | None = None) -> int:
+    if not isinstance(raw_ts, bool) and isinstance(raw_ts, (int, float)) and math.isfinite(raw_ts):
+        return int(raw_ts)
+    return int(time.time()) if default is None else default
+
+
+def sanitize_thread_id(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    tid = raw.strip()
+    if not tid or len(tid) > 128 or tid in (".", ".."):
+        return None
+    if any(
+        ch in "/\\"
+        or ch.isspace()
+        or unicodedata.category(ch).startswith("C")
+        for ch in tid
+    ):
+        return None
+    return tid
+
+
+def sanitize_thread_title(raw: object, default: str = DEFAULT_NEW_THREAD_TITLE) -> str:
+    if not isinstance(raw, str):
+        return default
+    cleaned = _strip_control_chars(raw).strip()[:MAX_CHAT_TITLE_CHARS].rstrip()
+    return cleaned or default
+
+
+def _thread_title_from_message(msg: dict, thread_id: str, thread_title: object) -> str:
+    if thread_title is not None:
+        return sanitize_thread_title(thread_title)
+    if thread_id == DEFAULT_CHAT_THREAD_ID:
+        return DEFAULT_CHAT_THREAD_TITLE
+    if msg["role"] == "user":
+        collapsed = " ".join(_strip_control_chars(msg["content"]).split())
+        if collapsed:
+            return sanitize_thread_title(collapsed)
+    return DEFAULT_NEW_THREAD_TITLE
+
+
+def _find_chat_thread(room: Room, thread_id: str) -> dict | None:
+    for thread in room.chat_threads:
+        if thread["id"] == thread_id:
+            return thread
+    return None
+
+
+def _default_chat_messages(room: Room) -> list[dict]:
+    thread = _find_chat_thread(room, DEFAULT_CHAT_THREAD_ID)
+    return thread["messages"] if thread is not None else []
+
+
+def _sync_default_chat_messages(room: Room) -> None:
+    thread = _find_chat_thread(room, DEFAULT_CHAT_THREAD_ID)
+    room.chat_messages = thread["messages"] if thread is not None else []
+
+
+def _evict_oldest_thread(threads: list[dict], *, protect_id: str | None = None) -> None:
+    if not threads:
+        return
+    candidates = [
+        (i, t)
+        for i, t in enumerate(threads)
+        if t["id"] != DEFAULT_CHAT_THREAD_ID and t["id"] != protect_id
+    ]
+    if not candidates:
+        candidates = [(i, t) for i, t in enumerate(threads) if t["id"] != protect_id]
+    if not candidates:
+        return
+    evict_idx, _ = min(candidates, key=lambda item: (item[1]["updated_at"], item[0]))
+    threads.pop(evict_idx)
+
+
+def _trim_chat_messages(messages: list[dict]) -> None:
+    while len(messages) > MAX_CHAT_MESSAGES:
+        messages.pop(0)
+    while len(messages) > 1 and len(dump_compact(messages)) > MAX_CHAT_BYTES:
+        messages.pop(0)
+
+
+def _trim_all_chat_threads(threads: list[dict], *, protect_id: str | None = None) -> None:
+    for thread in threads:
+        _trim_chat_messages(thread["messages"])
+    while len(threads) > MAX_CHAT_THREADS:
+        _evict_oldest_thread(threads, protect_id=protect_id)
+    while threads and len(dump_compact(threads)) > MAX_CHAT_TOTAL_BYTES:
+        multi = [t for t in threads if len(t["messages"]) > 1]
+        if multi:
+            victim = min(multi, key=lambda t: (t["messages"][0]["created_at"], t["updated_at"]))
+            victim["messages"].pop(0)
+            continue
+        non_empty = [t for t in threads if t["messages"]]
+        if len(non_empty) <= 1:
+            break
+        victim = min(non_empty, key=lambda t: (t["messages"][0]["created_at"], t["updated_at"]))
+        victim["messages"].pop(0)
+
+
+def verify_chat_owner(room: Room, owner_key: object) -> bool:
+    if not room.chat_owner_hash or not isinstance(owner_key, str) or not owner_key.strip():
+        return False
+    digest = hashlib.sha256(owner_key.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(digest, room.chat_owner_hash)
+
+
+async def _safe_flush_room(
+    state_dir: Path,
+    token: str,
+    room: Room,
+    rooms: dict[str, Room],
+) -> None:
+    try:
+        await _flush_room(state_dir, token, room, rooms)
+    except OSError:
+        pass
+
+
+async def create_chat_thread(
+    room: Room,
+    raw_thread: object,
+    *,
+    state_dir: Path | None = None,
+    token: str | None = None,
+    rooms: dict[str, Room] | None = None,
+) -> tuple[dict, bool]:
+    async with room.ws.durable_lock:
+        if rooms is not None and token is not None and rooms.get(token) is not room:
+            raise web.HTTPNotFound(text="Room not found or expired")
+        if not isinstance(raw_thread, dict):
+            raise ValueError("Invalid chat thread")
+        tid = sanitize_thread_id(raw_thread.get("id"))
+        if tid is None:
+            raise ValueError("Invalid thread id")
+        existing = _find_chat_thread(room, tid)
+        if existing is not None:
+            return existing, False
+        default_title = (
+            DEFAULT_CHAT_THREAD_TITLE if tid == DEFAULT_CHAT_THREAD_ID else DEFAULT_NEW_THREAD_TITLE
+        )
+        title = sanitize_thread_title(raw_thread.get("title"), default=default_title)
+        now_ts = int(time.time())
+        created_at = _sanitize_timestamp(raw_thread.get("created_at"), default=now_ts)
+        updated_at = _sanitize_timestamp(raw_thread.get("updated_at"), default=created_at)
+        while len(room.chat_threads) >= MAX_CHAT_THREADS:
+            _evict_oldest_thread(room.chat_threads)
+        thread = {
+            "id": tid,
+            "title": title,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "messages": [],
+        }
+        room.chat_threads.append(thread)
+        _sync_default_chat_messages(room)
+        room.chat_version += 1
+        room.touched = time.monotonic()
+        room.updated_at = time.time()
+        room.dirty = True
+        if state_dir is not None and token is not None and rooms is not None:
+            room.ws.spawn(_safe_flush_room(state_dir, token, room, rooms))
+        await room.ws.broadcast_json_all(
+            {"type": "chat_thread_created", "thread": thread},
+            dump_compact,
+            GZIP_MIN_BYTES,
+        )
+        return thread, True
+
+
+async def rename_chat_thread(
+    room: Room,
+    thread_id: object,
+    title: object,
+    *,
+    state_dir: Path | None = None,
+    token: str | None = None,
+    rooms: dict[str, Room] | None = None,
+) -> dict | None:
+    async with room.ws.durable_lock:
+        if rooms is not None and token is not None and rooms.get(token) is not room:
+            raise web.HTTPNotFound(text="Room not found or expired")
+        tid = sanitize_thread_id(thread_id)
+        if tid is None:
+            raise ValueError("Invalid thread id")
+        thread = _find_chat_thread(room, tid)
+        if thread is None:
+            return None
+        clean_title = sanitize_thread_title(title)
+        thread["title"] = clean_title
+        thread["updated_at"] = int(time.time())
+        room.chat_version += 1
+        room.touched = time.monotonic()
+        room.updated_at = time.time()
+        room.dirty = True
+        if state_dir is not None and token is not None and rooms is not None:
+            room.ws.spawn(_safe_flush_room(state_dir, token, room, rooms))
+        await room.ws.broadcast_json_all(
+            {"type": "chat_thread_renamed", "thread_id": tid, "title": clean_title},
+            dump_compact,
+            GZIP_MIN_BYTES,
+        )
+        return thread
+
+
+async def delete_chat_thread(
+    room: Room,
+    thread_id: object,
+    owner_key: object,
+    *,
+    state_dir: Path | None = None,
+    token: str | None = None,
+    rooms: dict[str, Room] | None = None,
+) -> tuple[bool, bool]:
+    async with room.ws.durable_lock:
+        if rooms is not None and token is not None and rooms.get(token) is not room:
+            raise web.HTTPNotFound(text="Room not found or expired")
+        if not verify_chat_owner(room, owner_key):
+            return False, False
+        tid = sanitize_thread_id(thread_id)
+        if tid is None:
+            return True, False
+        idx = next((i for i, t in enumerate(room.chat_threads) if t["id"] == tid), None)
+        if idx is None:
+            return True, False
+        removed = room.chat_threads.pop(idx)
+        removed["messages"].clear()
+        _sync_default_chat_messages(room)
+        room.chat_version += 1
+        room.touched = time.monotonic()
+        room.updated_at = time.time()
+        room.dirty = True
+        if state_dir is not None and token is not None and rooms is not None:
+            room.ws.spawn(_safe_flush_room(state_dir, token, room, rooms))
+        await room.ws.broadcast_json_all(
+            {"type": "chat_thread_deleted", "thread_id": tid},
+            dump_compact,
+            GZIP_MIN_BYTES,
+        )
+        return True, True
+
+
+async def append_chat_message(
+    room: Room,
+    raw_msg: object,
+    thread_id: object = DEFAULT_CHAT_THREAD_ID,
+    thread_title: object = None,
+    *,
+    state_dir: Path | None = None,
+    token: str | None = None,
+    rooms: dict[str, Room] | None = None,
+) -> tuple[dict, str, bool]:
+    async with room.ws.durable_lock:
+        if rooms is not None and token is not None and rooms.get(token) is not room:
+            raise web.HTTPNotFound(text="Room not found or expired")
+        if thread_id is None:
+            tid = DEFAULT_CHAT_THREAD_ID
+        else:
+            tid = sanitize_thread_id(thread_id)
+            if tid is None:
+                raise ValueError("Invalid thread id")
+        msg = sanitize_chat_message(raw_msg)
+        if msg is None:
+            raise ValueError("Invalid chat message")
+        thread = _find_chat_thread(room, tid)
+        if thread is None:
+            while len(room.chat_threads) >= MAX_CHAT_THREADS:
+                _evict_oldest_thread(room.chat_threads, protect_id=tid)
+            title = _thread_title_from_message(msg, tid, thread_title)
+            thread = {
+                "id": tid,
+                "title": title,
+                "created_at": msg["created_at"],
+                "updated_at": msg["created_at"],
+                "messages": [],
+            }
+            room.chat_threads.append(thread)
+        for existing in thread["messages"]:
+            if existing["id"] == msg["id"]:
+                return existing, tid, False
+        thread["messages"].append(msg)
+        _trim_chat_messages(thread["messages"])
+        _trim_all_chat_threads(room.chat_threads, protect_id=tid)
+        thread["updated_at"] = int(time.time())
+        _sync_default_chat_messages(room)
+        room.chat_version += 1
+        room.touched = time.monotonic()
+        room.updated_at = time.time()
+        room.dirty = True
+        if state_dir is not None and token is not None and rooms is not None:
+            room.ws.spawn(_safe_flush_room(state_dir, token, room, rooms))
+        await room.ws.broadcast_json_all(
+            {"type": "chat_message", "thread_id": tid, "message": msg},
+            dump_compact,
+            GZIP_MIN_BYTES,
+        )
+        return msg, tid, True
+
+
+async def clear_chat_messages(
+    room: Room,
+    owner_key: object,
+    thread_id: object = None,
+    *,
+    state_dir: Path | None = None,
+    token: str | None = None,
+    rooms: dict[str, Room] | None = None,
+) -> bool:
+    async with room.ws.durable_lock:
+        if rooms is not None and token is not None and rooms.get(token) is not room:
+            raise web.HTTPNotFound(text="Room not found or expired")
+        if not verify_chat_owner(room, owner_key):
+            return False
+        if thread_id is not None:
+            tid = sanitize_thread_id(thread_id)
+            if tid is None:
+                raise ValueError("Invalid thread id")
+            thread = _find_chat_thread(room, tid)
+            if thread is not None:
+                thread["messages"].clear()
+                thread["updated_at"] = int(time.time())
+            broadcast_payload: dict = {"type": "chat_cleared", "thread_id": tid}
+        else:
+            for t in room.chat_threads:
+                t["messages"].clear()
+            room.chat_threads.clear()
+            room.chat_messages.clear()
+            broadcast_payload = {"type": "chat_cleared"}
+        _sync_default_chat_messages(room)
+        room.chat_version += 1
+        room.touched = time.monotonic()
+        room.updated_at = time.time()
+        room.dirty = True
+        if state_dir is not None and token is not None and rooms is not None:
+            room.ws.spawn(_safe_flush_room(state_dir, token, room, rooms))
+        await room.ws.broadcast_json_all(
+            broadcast_payload,
+            dump_compact,
+            GZIP_MIN_BYTES,
+        )
+        return True
 
 
 def _build_snapshot_response_body(
@@ -583,6 +1060,54 @@ def _delete_room_file(state_dir: Path, token: str) -> None:
         (state_dir / f"{token}.json.gz").unlink(missing_ok=True)
     except OSError:
         pass
+    _delete_chat_owner_file(state_dir, token)
+
+
+def _chat_owner_path(state_dir: Path, token: str) -> Path:
+    return state_dir / f"{token}.chat.json"
+
+
+def _save_chat_owner_file(state_dir: Path, token: str, chat_owner_hash: str) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    target = _chat_owner_path(state_dir, token)
+    tmp = state_dir / f"{token}.chat.{secrets.token_hex(4)}.tmp"
+    body = dump_compact({"chat_owner_hash": chat_owner_hash})
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, target)
+
+
+def _load_chat_owner_file(state_dir: Path, token: str) -> str | None:
+    path = _chat_owner_path(state_dir, token)
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        raw = path.read_bytes()
+        data = load_json_strict(raw)
+        if isinstance(data, dict):
+            val = data.get("chat_owner_hash")
+            if _is_valid_sha256_hex(val):
+                return val
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        pass
+    return None
+
+
+def _delete_chat_owner_file(state_dir: Path, token: str) -> None:
+    try:
+        _chat_owner_path(state_dir, token).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _serialize_room_for_disk(
@@ -591,6 +1116,9 @@ def _serialize_room_for_disk(
     revision: int,
     updated_at: float,
     name: str | None = None,
+    chat_messages: list[dict] | None = None,
+    chat_owner_hash: str | None = None,
+    chat_threads: list[dict] | None = None,
 ) -> bytes:
     if not math.isfinite(updated_at):
         raise ValueError("Non-finite updated_at")
@@ -612,6 +1140,15 @@ def _serialize_room_for_disk(
     if name is not None:
         parts.append(b',"name":')
         parts.append(json.dumps(name, allow_nan=False).encode())
+    if chat_threads:
+        parts.append(b',"chat_threads":')
+        parts.append(dump_compact(chat_threads))
+    elif chat_messages:
+        parts.append(b',"chat_messages":')
+        parts.append(dump_compact(chat_messages))
+    if chat_owner_hash is not None:
+        parts.append(b',"chat_owner_hash":')
+        parts.append(json.dumps(chat_owner_hash, allow_nan=False).encode())
     parts.append(b"}")
     return b"".join(parts)
 
@@ -642,6 +1179,7 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
                 continue
             if now_wall - updated_at > TTL:
                 path.unlink(missing_ok=True)
+                _delete_chat_owner_file(state_dir, token)
                 _delete_room_blobs_dir(state_dir, token)
                 continue
             document = data.get("document")
@@ -664,6 +1202,75 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
             blob_meta, blobs_bytes = _load_room_blobs_from_dir(state_dir, token)
             raw_name = data.get("name")
             name = sanitize_room_name(raw_name) if isinstance(raw_name, str) else None
+            raw_threads = data.get("chat_threads")
+            chat_threads: list[dict] = []
+            if isinstance(raw_threads, list):
+                seen_thread_ids: set[str] = set()
+                for raw_t in raw_threads:
+                    if not isinstance(raw_t, dict):
+                        continue
+                    tid = sanitize_thread_id(raw_t.get("id"))
+                    if tid is None or tid in seen_thread_ids:
+                        continue
+                    seen_thread_ids.add(tid)
+                    default_title = (
+                        DEFAULT_CHAT_THREAD_TITLE
+                        if tid == DEFAULT_CHAT_THREAD_ID
+                        else DEFAULT_NEW_THREAD_TITLE
+                    )
+                    title = sanitize_thread_title(raw_t.get("title"), default=default_title)
+                    t_created = _sanitize_timestamp(raw_t.get("created_at"), default=int(updated_at))
+                    t_updated = _sanitize_timestamp(raw_t.get("updated_at"), default=t_created)
+                    msgs: list[dict] = []
+                    raw_t_msgs = raw_t.get("messages")
+                    if isinstance(raw_t_msgs, list):
+                        seen_msg_ids: set[str] = set()
+                        for raw_item in raw_t_msgs:
+                            msg = sanitize_chat_message(raw_item)
+                            if msg is not None and msg["id"] not in seen_msg_ids:
+                                seen_msg_ids.add(msg["id"])
+                                msgs.append(msg)
+                    chat_threads.append(
+                        {
+                            "id": tid,
+                            "title": title,
+                            "created_at": t_created,
+                            "updated_at": t_updated,
+                            "messages": msgs,
+                        }
+                    )
+                _trim_all_chat_threads(chat_threads)
+            else:
+                raw_chat = data.get("chat_messages")
+                legacy_msgs: list[dict] = []
+                if isinstance(raw_chat, list):
+                    seen_chat_ids: set[str] = set()
+                    for raw_item in raw_chat:
+                        msg = sanitize_chat_message(raw_item)
+                        if msg is not None and msg["id"] not in seen_chat_ids:
+                            seen_chat_ids.add(msg["id"])
+                            legacy_msgs.append(msg)
+                    _trim_chat_messages(legacy_msgs)
+                if legacy_msgs:
+                    chat_threads.append(
+                        {
+                            "id": DEFAULT_CHAT_THREAD_ID,
+                            "title": DEFAULT_CHAT_THREAD_TITLE,
+                            "created_at": legacy_msgs[0]["created_at"],
+                            "updated_at": legacy_msgs[-1]["created_at"],
+                            "messages": legacy_msgs,
+                        }
+                    )
+            default_msgs = next(
+                (t["messages"] for t in chat_threads if t["id"] == DEFAULT_CHAT_THREAD_ID),
+                [],
+            )
+            raw_owner_hash = data.get("chat_owner_hash")
+            chat_owner_hash = (
+                raw_owner_hash
+                if _is_valid_sha256_hex(raw_owner_hash)
+                else _load_chat_owner_file(state_dir, token)
+            )
             age = max(0.0, now_wall - updated_at)
             rooms[token] = Room(
                 document_raw=doc_raw,
@@ -679,6 +1286,9 @@ def _load_rooms_from_dir(state_dir: Path) -> dict[str, Room]:
                 blob_meta=blob_meta,
                 blobs_bytes=blobs_bytes,
                 name=name,
+                chat_messages=default_msgs,
+                chat_threads=chat_threads,
+                chat_owner_hash=chat_owner_hash,
             )
         except Exception:
             continue
@@ -695,17 +1305,39 @@ async def _flush_room(
         if rooms.get(token) is not room:
             return
         revision = room.revision
+        chat_version = room.chat_version
         updated_at = room.updated_at
         document_raw = room.document_raw
         stroke_items = list(room.stroke_raw.items())
         name = room.name
+        chat_threads = [
+            {
+                "id": t["id"],
+                "title": t["title"],
+                "created_at": t["created_at"],
+                "updated_at": t["updated_at"],
+                "messages": list(t["messages"]),
+            }
+            for t in room.chat_threads
+        ]
+        chat_owner_hash = room.chat_owner_hash
         body = await asyncio.to_thread(
-            _serialize_room_for_disk, document_raw, stroke_items, revision, updated_at, name
+            _serialize_room_for_disk,
+            document_raw,
+            stroke_items,
+            revision,
+            updated_at,
+            name,
+            None,
+            None,
+            chat_threads,
         )
         if rooms.get(token) is not room:
             return
         await asyncio.to_thread(_save_room_file, state_dir, token, body)
-        if room.revision == revision:
+        if chat_owner_hash is not None:
+            await asyncio.to_thread(_save_chat_owner_file, state_dir, token, chat_owner_hash)
+        if room.revision == revision and room.chat_version == chat_version:
             room.dirty = False
         room.saved_updated_at = max(room.saved_updated_at, updated_at)
 
@@ -884,6 +1516,8 @@ async def create(request):
     if len(rooms) >= MAX_ROOMS:
         raise web.HTTPServiceUnavailable(text="Room limit reached")
     token = secrets.token_urlsafe(32)
+    chat_owner_key = secrets.token_urlsafe(32)
+    chat_owner_hash = hashlib.sha256(chat_owner_key.encode("utf-8")).hexdigest()
     room = Room(
         document_raw=doc_raw,
         document_bytes=doc_bytes,
@@ -892,6 +1526,7 @@ async def create(request):
         strokes_bytes=strokes_bytes,
         dirty=True,
         name=room_name,
+        chat_owner_hash=chat_owner_hash,
     )
     rooms[token] = room
     state_dir = request.app[STATE_DIR]
@@ -900,7 +1535,7 @@ async def create(request):
             await _flush_room(state_dir, token, room, rooms)
         except OSError:
             pass
-    resp_payload = {"room": token, "revision": 0}
+    resp_payload = {"room": token, "revision": 0, "chat_owner_key": chat_owner_key}
     if room.name is not None:
         resp_payload["name"] = room.name
     return await json_response(request, resp_payload, status=201)
@@ -1230,6 +1865,154 @@ async def exchange_live(request):
     return await json_response(request, reply)
 
 
+async def get_chat(request):
+    room = get_room(request)
+    return await json_response(
+        request,
+        {
+            "messages": list(_default_chat_messages(room)),
+            "threads": room.chat_threads,
+        },
+        status=200,
+    )
+
+
+async def post_chat(request):
+    token = request.match_info["room"]
+    room = get_room(request)
+    data, _ = await read_json_body(request, max_bytes=MAX_CHAT_BYTES)
+    raw_msg = data["message"] if "message" in data else data
+    thread_id = data.get("thread_id", DEFAULT_CHAT_THREAD_ID)
+    thread_title = data.get("thread_title")
+    try:
+        msg, tid, created = await append_chat_message(
+            room,
+            raw_msg,
+            thread_id=thread_id,
+            thread_title=thread_title,
+            state_dir=request.app[STATE_DIR],
+            token=token,
+            rooms=request.app[ROOMS],
+        )
+    except ValueError as err:
+        return await json_response(request, {"error": str(err)}, status=400)
+    return await json_response(
+        request, {"thread_id": tid, "message": msg}, status=201 if created else 200
+    )
+
+
+async def clear_chat(request):
+    token = request.match_info["room"]
+    room = get_room(request)
+    data, _ = await read_json_body(request, max_bytes=16 * 1024)
+    try:
+        ok = await clear_chat_messages(
+            room,
+            data.get("owner_key"),
+            thread_id=data.get("thread_id"),
+            state_dir=request.app[STATE_DIR],
+            token=token,
+            rooms=request.app[ROOMS],
+        )
+    except ValueError as err:
+        return await json_response(request, {"error": str(err)}, status=400)
+    if not ok:
+        return await json_response(
+            request, {"error": "Only room creator can clear chat"}, status=403
+        )
+    return await json_response(request, {"cleared": True}, status=200)
+
+
+async def get_chats(request):
+    room = get_room(request)
+    return await json_response(request, {"threads": room.chat_threads}, status=200)
+
+
+async def post_chats(request):
+    token = request.match_info["room"]
+    room = get_room(request)
+    data, _ = await read_json_body(request, max_bytes=16 * 1024)
+    raw_thread = data["thread"] if "thread" in data else data
+    try:
+        thread, created = await create_chat_thread(
+            room,
+            raw_thread,
+            state_dir=request.app[STATE_DIR],
+            token=token,
+            rooms=request.app[ROOMS],
+        )
+    except ValueError as err:
+        return await json_response(request, {"error": str(err)}, status=400)
+    return await json_response(request, {"thread": thread}, status=201 if created else 200)
+
+
+async def post_chat_thread_message(request):
+    token = request.match_info["room"]
+    thread_id = request.match_info["thread_id"]
+    room = get_room(request)
+    data, _ = await read_json_body(request, max_bytes=MAX_CHAT_BYTES)
+    raw_msg = data["message"] if "message" in data else data
+    thread_title = data.get("thread_title")
+    try:
+        msg, tid, created = await append_chat_message(
+            room,
+            raw_msg,
+            thread_id=thread_id,
+            thread_title=thread_title,
+            state_dir=request.app[STATE_DIR],
+            token=token,
+            rooms=request.app[ROOMS],
+        )
+    except ValueError as err:
+        return await json_response(request, {"error": str(err)}, status=400)
+    return await json_response(
+        request, {"thread_id": tid, "message": msg}, status=201 if created else 200
+    )
+
+
+async def rename_chat_thread_handler(request):
+    token = request.match_info["room"]
+    thread_id = request.match_info["thread_id"]
+    room = get_room(request)
+    data, _ = await read_json_body(request, max_bytes=16 * 1024)
+    try:
+        thread = await rename_chat_thread(
+            room,
+            thread_id,
+            data.get("title"),
+            state_dir=request.app[STATE_DIR],
+            token=token,
+            rooms=request.app[ROOMS],
+        )
+    except ValueError as err:
+        return await json_response(request, {"error": str(err)}, status=400)
+    if thread is None:
+        return await json_response(request, {"error": "Chat thread not found"}, status=404)
+    return await json_response(request, {"thread": thread}, status=200)
+
+
+async def delete_chat_thread_handler(request):
+    token = request.match_info["room"]
+    thread_id = request.match_info["thread_id"]
+    room = get_room(request)
+    data, _ = await read_json_body(request, max_bytes=16 * 1024)
+    authorized, deleted = await delete_chat_thread(
+        room,
+        thread_id,
+        data.get("owner_key"),
+        state_dir=request.app[STATE_DIR],
+        token=token,
+        rooms=request.app[ROOMS],
+    )
+    if not authorized:
+        return await json_response(
+            request, {"error": "Only room creator can delete chat thread"}, status=403
+        )
+    if not deleted:
+        return await json_response(request, {"error": "Chat thread not found"}, status=404)
+    return await json_response(request, {"deleted": True}, status=200)
+
+
 async def put_blob(request):
     token = request.match_info["room"]
     room = get_room(request, touch=False)
@@ -1458,6 +2241,14 @@ def make_app(state_dir: Path | str | None = None):
     app.router.add_get("/rooms/{room}", snapshot)
     app.router.add_post("/rooms/{room}/events", exchange)
     app.router.add_post("/rooms/{room}/live", exchange_live)
+    app.router.add_get("/rooms/{room}/chat", get_chat)
+    app.router.add_post("/rooms/{room}/chat", post_chat)
+    app.router.add_post("/rooms/{room}/chat/clear", clear_chat)
+    app.router.add_get("/rooms/{room}/chats", get_chats)
+    app.router.add_post("/rooms/{room}/chats", post_chats)
+    app.router.add_post("/rooms/{room}/chats/{thread_id}/messages", post_chat_thread_message)
+    app.router.add_post("/rooms/{room}/chats/{thread_id}/rename", rename_chat_thread_handler)
+    app.router.add_post("/rooms/{room}/chats/{thread_id}/delete", delete_chat_thread_handler)
     app.router.add_get("/rooms/{room}/ws", make_ws_handler(sys.modules[__name__]))
     app.router.add_put("/rooms/{room}/blobs/{blob}", put_blob)
     app.router.add_head("/rooms/{room}/blobs/{blob}", head_blob)

@@ -36,6 +36,13 @@ run_command(
 )
 
 rnote_ui_sources = files(
+    'ai/context.rs',
+    'ai/latex.rs',
+    'ai/markdown.rs',
+    'ai/mod.rs',
+    'ai/panel.rs',
+    'ai/provider.rs',
+    'ai/store.rs',
     'app/appactions.rs',
     'app/mod.rs',
     'appmenu.rs',

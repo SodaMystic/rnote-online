@@ -50,6 +50,36 @@ const TOAST_BLOBS_UNSUPPORTED: &str = "На сервере не обновлён
 const TOAST_COMMIT_TOO_LARGE: &str = "Изменение слишком большое для комнаты (> 24 MiB) — отправка пропущена, сеанс продолжается.";
 const TOAST_SERVER_413: &str = "Объект не отправлен: превышен лимит размера комнаты (413). Сеанс продолжается.";
 
+#[derive(Debug, Clone)]
+pub(crate) enum ChatEvent {
+    ThreadsSnapshot(Vec<Value>),
+    Snapshot(Vec<Value>),
+    ThreadCreated(Value),
+    ThreadRenamed { thread_id: String, title: String },
+    ThreadDeleted { thread_id: String },
+    Message { thread_id: String, message: Value },
+    Cleared { thread_id: Option<String> },
+}
+
+type ChatEventHandler = Rc<dyn Fn(&RnCanvas, ChatEvent)>;
+
+thread_local! {
+    static CHAT_EVENT_HANDLER: RefCell<Option<ChatEventHandler>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn set_chat_event_handler(handler: impl Fn(&RnCanvas, ChatEvent) + 'static) {
+    CHAT_EVENT_HANDLER.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::new(handler));
+    });
+}
+
+fn emit_chat_event(canvas: &RnCanvas, event: ChatEvent) {
+    let handler = CHAT_EVENT_HANDLER.with(|slot| slot.borrow().clone());
+    if let Some(handler) = handler {
+        handler(canvas, event);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct OnlineSession {
     running: Rc<Cell<bool>>,
@@ -58,6 +88,503 @@ pub(crate) struct OnlineSession {
     live: live::Live,
     state: Rc<RefCell<CollaborationState>>,
     collab_history: Rc<RefCell<CollabHistory>>,
+    ws_handle: Option<ws_client::WsHandle>,
+    ws_ready: bool,
+    http_fallback: bool,
+    nickname: Option<String>,
+    cursor_color: Option<String>,
+}
+
+pub(crate) fn active_room_url(canvas: &RnCanvas) -> Option<String> {
+    canvas
+        .imp()
+        .online_session
+        .borrow()
+        .as_ref()
+        .map(|session| session.url.clone())
+}
+
+pub(crate) fn can_clear_room_chat(canvas: &RnCanvas) -> bool {
+    let Some(url) = active_room_url(canvas) else {
+        return true;
+    };
+    crate::localsettings::load_online_room_owner_key(&url).is_some()
+}
+
+pub(crate) fn local_author_info(canvas: &RnCanvas) -> (String, String) {
+    let (session_nick, session_color) = canvas
+        .imp()
+        .online_session
+        .borrow()
+        .as_ref()
+        .map(|s| (s.nickname.clone(), s.cursor_color.clone()))
+        .unwrap_or((None, None));
+    let name = session_nick
+        .or_else(crate::localsettings::load_online_nickname)
+        .and_then(|s| ws_proto::sanitize_nickname(&s))
+        .unwrap_or_else(|| "Участник".to_owned());
+    let color = session_color
+        .or_else(crate::localsettings::load_online_cursor_color)
+        .and_then(|s| ws_proto::sanitize_color(&s))
+        .unwrap_or_else(|| "#3584e4".to_owned());
+    (name, color)
+}
+
+fn clear_session_ws(weak_canvas: &glib::WeakRef<RnCanvas>) {
+    if let Some(canvas) = weak_canvas.upgrade()
+        && let Some(session) = canvas.imp().online_session.borrow_mut().as_mut()
+    {
+        session.ws_handle = None;
+        session.ws_ready = false;
+    }
+}
+
+fn extract_chat_snapshot(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(items) => items,
+        Value::Object(mut map) => {
+            if let Some(Value::Array(items)) = map.remove("chat") {
+                items
+            } else if let Some(Value::Array(items)) = map.remove("messages") {
+                items
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn extract_chat_threads(value: &Value) -> Option<Vec<Value>> {
+    value
+        .as_object()
+        .and_then(|map| map.get("threads"))
+        .and_then(Value::as_array)
+        .cloned()
+}
+
+fn normalize_thread_id(thread_id: &str) -> String {
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() {
+        crate::ai::store::DEFAULT_THREAD_ID.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn encode_path_segment(seg: &str) -> String {
+    if seg == "." || seg == ".." {
+        return seg.replace('.', "%2E");
+    }
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn session_chat_target(
+    canvas: &RnCanvas,
+) -> Option<(
+    String,
+    Option<ws_client::WsHandle>,
+    bool,
+    bool,
+    Rc<Cell<bool>>,
+)> {
+    let target = canvas.imp().online_session.borrow().as_ref().map(|session| {
+        (
+            session.url.clone(),
+            session.ws_handle.clone(),
+            session.ws_ready,
+            session.http_fallback,
+            session.running.clone(),
+        )
+    })?;
+    if !target.4.get() {
+        return None;
+    }
+    Some(target)
+}
+
+async fn post_json_status_ok(
+    agent: ureq::Agent,
+    url: String,
+    body: Arc<EncodedBody>,
+) -> Result<(), RequestError> {
+    blocking::unblock(move || {
+        let mut req = agent.post(&url).set("Content-Type", "application/json");
+        if body.gzip {
+            req = req.set("Content-Encoding", "gzip");
+        }
+        match req.send_bytes(&body.bytes) {
+            Ok(response) => {
+                let status = response.status();
+                if (200..300).contains(&status) {
+                    Ok(())
+                } else {
+                    Err(RequestError {
+                        status: Some(status),
+                        retryable: false,
+                        message: format!("Сервер вернул HTTP {status}"),
+                    })
+                }
+            }
+            Err(ureq::Error::Status(code, _)) => Err(RequestError {
+                status: Some(code),
+                retryable: matches!(code, 408 | 429 | 500 | 502 | 503 | 504),
+                message: format!("Сервер вернул HTTP {code}"),
+            }),
+            Err(_) => Err(RequestError {
+                status: None,
+                retryable: true,
+                message: "Не удалось связаться с сервером (тайм-аут или ошибка сети)".to_owned(),
+            }),
+        }
+    })
+    .await
+}
+
+async fn fetch_http_chat_snapshot(
+    agent: ureq::Agent,
+    url: String,
+    weak_canvas: glib::WeakRef<RnCanvas>,
+    running: Rc<Cell<bool>>,
+) {
+    let chats_url = format!("{url}/chats");
+    match request::<Value>(agent.clone(), chats_url, None).await {
+        Ok(val) => {
+            if let Some(threads) = extract_chat_threads(&val) {
+                if running.get()
+                    && let Some(canvas) = weak_canvas.upgrade()
+                {
+                    emit_chat_event(&canvas, ChatEvent::ThreadsSnapshot(threads));
+                }
+                return;
+            }
+        }
+        Err(err) => {
+            tracing::debug!("HTTP GET /chats snapshot unavailable, falling back to /chat: {err}");
+        }
+    }
+
+    let chat_url = format!("{url}/chat");
+    match request::<Value>(agent, chat_url, None).await {
+        Ok(val) => {
+            if running.get()
+                && let Some(canvas) = weak_canvas.upgrade()
+            {
+                if let Some(threads) = extract_chat_threads(&val) {
+                    emit_chat_event(&canvas, ChatEvent::ThreadsSnapshot(threads));
+                } else {
+                    emit_chat_event(&canvas, ChatEvent::Snapshot(extract_chat_snapshot(val)));
+                }
+            }
+        }
+        Err(err) => {
+            tracing::debug!("HTTP GET /chat snapshot skipped: {err}");
+        }
+    }
+}
+
+pub(crate) fn send_chat_message(
+    canvas: &RnCanvas,
+    thread_id: &str,
+    thread_title: Option<&str>,
+    message: Value,
+) {
+    let Some((url, ws_handle, ws_ready, http_fallback, running)) = session_chat_target(canvas) else {
+        return;
+    };
+    let tid = normalize_thread_id(thread_id);
+    let title_owned = thread_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if ws_ready
+        && !http_fallback
+        && let Some(handle) = ws_handle
+    {
+        match ws_proto::encode_client_control(&ws_proto::ClientControl::ChatAppend {
+            thread_id: Some(tid.clone()),
+            thread_title: title_owned.clone(),
+            message: message.clone(),
+        }) {
+            Ok(json) => {
+                if handle.send_control_json(json) {
+                    return;
+                }
+                tracing::debug!("WS control channel closed; falling back to HTTP POST /chat");
+            }
+            Err(err) => {
+                tracing::warn!("Failed to encode WS chat_append frame: {err}");
+                return;
+            }
+        }
+    }
+    let weak_canvas = canvas.downgrade();
+    let chat_url = format!("{url}/chat");
+    let mut obj = serde_json::Map::new();
+    obj.insert("thread_id".to_owned(), Value::String(tid.clone()));
+    if let Some(title) = title_owned {
+        obj.insert("thread_title".to_owned(), Value::String(title));
+    }
+    obj.insert("message".to_owned(), message.clone());
+    let payload = Value::Object(obj);
+    glib::spawn_future_local(async move {
+        let Ok((body, _)) = encode_json_body(payload).await else {
+            return;
+        };
+        let agent = build_http_agent();
+        match post_json_status_ok(agent, chat_url, body).await {
+            Ok(()) => {
+                if running.get()
+                    && let Some(canvas) = weak_canvas.upgrade()
+                {
+                    emit_chat_event(
+                        &canvas,
+                        ChatEvent::Message {
+                            thread_id: tid,
+                            message,
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::debug!("HTTP POST /chat failed: {err}");
+            }
+        }
+    });
+}
+
+pub(crate) fn create_room_chat_thread(canvas: &RnCanvas, thread: Value) {
+    let Some((url, ws_handle, ws_ready, http_fallback, running)) = session_chat_target(canvas) else {
+        return;
+    };
+    if ws_ready
+        && !http_fallback
+        && let Some(handle) = ws_handle
+    {
+        match ws_proto::encode_client_control(&ws_proto::ClientControl::ChatThreadCreate {
+            thread: thread.clone(),
+        }) {
+            Ok(json) => {
+                if handle.send_control_json(json) {
+                    return;
+                }
+                tracing::debug!("WS control channel closed; falling back to HTTP POST /chats");
+            }
+            Err(err) => {
+                tracing::warn!("Failed to encode WS chat_thread_create frame: {err}");
+                return;
+            }
+        }
+    }
+    let weak_canvas = canvas.downgrade();
+    let chats_url = format!("{url}/chats");
+    let payload = serde_json::json!({ "thread": thread });
+    glib::spawn_future_local(async move {
+        let Ok((body, _)) = encode_json_body(payload).await else {
+            return;
+        };
+        let agent = build_http_agent();
+        match post_json_status_ok(agent, chats_url, body).await {
+            Ok(()) => {
+                if running.get()
+                    && let Some(canvas) = weak_canvas.upgrade()
+                {
+                    emit_chat_event(&canvas, ChatEvent::ThreadCreated(thread));
+                }
+            }
+            Err(err) => {
+                tracing::debug!("HTTP POST /chats failed: {err}");
+            }
+        }
+    });
+}
+
+pub(crate) fn rename_room_chat_thread(canvas: &RnCanvas, thread_id: &str, title: &str) {
+    let Some((url, ws_handle, ws_ready, http_fallback, running)) = session_chat_target(canvas) else {
+        return;
+    };
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let tid = tid.to_owned();
+    let title = title.to_owned();
+    if ws_ready
+        && !http_fallback
+        && let Some(handle) = ws_handle
+    {
+        match ws_proto::encode_client_control(&ws_proto::ClientControl::ChatThreadRename {
+            thread_id: tid.clone(),
+            title: title.clone(),
+        }) {
+            Ok(json) => {
+                if handle.send_control_json(json) {
+                    return;
+                }
+                tracing::debug!(
+                    "WS control channel closed; falling back to HTTP POST /chats/{{id}}/rename"
+                );
+            }
+            Err(err) => {
+                tracing::warn!("Failed to encode WS chat_thread_rename frame: {err}");
+                return;
+            }
+        }
+    }
+    let weak_canvas = canvas.downgrade();
+    let rename_url = format!("{url}/chats/{}/rename", encode_path_segment(&tid));
+    let payload = serde_json::json!({ "title": title });
+    glib::spawn_future_local(async move {
+        let Ok((body, _)) = encode_json_body(payload).await else {
+            return;
+        };
+        let agent = build_http_agent();
+        match post_json_status_ok(agent, rename_url, body).await {
+            Ok(()) => {
+                if running.get()
+                    && let Some(canvas) = weak_canvas.upgrade()
+                {
+                    emit_chat_event(
+                        &canvas,
+                        ChatEvent::ThreadRenamed {
+                            thread_id: tid,
+                            title,
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::debug!("HTTP POST /chats/{{id}}/rename failed: {err}");
+            }
+        }
+    });
+}
+
+pub(crate) fn delete_room_chat_thread(canvas: &RnCanvas, thread_id: &str) {
+    let Some((url, ws_handle, ws_ready, http_fallback, running)) = session_chat_target(canvas) else {
+        return;
+    };
+    let Some(owner_key) = crate::localsettings::load_online_room_owner_key(&url) else {
+        tracing::debug!("Skipping room chat thread delete: no local owner key for room");
+        return;
+    };
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let tid = tid.to_owned();
+    if ws_ready
+        && !http_fallback
+        && let Some(handle) = ws_handle
+    {
+        match ws_proto::encode_client_control(&ws_proto::ClientControl::ChatThreadDelete {
+            thread_id: tid.clone(),
+            owner_key: owner_key.clone(),
+        }) {
+            Ok(json) => {
+                if handle.send_control_json(json) {
+                    return;
+                }
+                tracing::debug!(
+                    "WS control channel closed; falling back to HTTP POST /chats/{{id}}/delete"
+                );
+            }
+            Err(err) => {
+                tracing::warn!("Failed to encode WS chat_thread_delete frame: {err}");
+                return;
+            }
+        }
+    }
+    let weak_canvas = canvas.downgrade();
+    let delete_url = format!("{url}/chats/{}/delete", encode_path_segment(&tid));
+    let payload = serde_json::json!({ "owner_key": owner_key });
+    glib::spawn_future_local(async move {
+        let Ok((body, _)) = encode_json_body(payload).await else {
+            return;
+        };
+        let agent = build_http_agent();
+        match post_json_status_ok(agent, delete_url, body).await {
+            Ok(()) => {
+                if running.get()
+                    && let Some(canvas) = weak_canvas.upgrade()
+                {
+                    emit_chat_event(&canvas, ChatEvent::ThreadDeleted { thread_id: tid });
+                }
+            }
+            Err(err) => {
+                tracing::debug!("HTTP POST /chats/{{id}}/delete failed: {err}");
+            }
+        }
+    });
+}
+
+pub(crate) fn clear_room_chat(canvas: &RnCanvas, thread_id: Option<&str>) {
+    let Some((url, ws_handle, ws_ready, http_fallback, running)) = session_chat_target(canvas) else {
+        return;
+    };
+    let Some(owner_key) = crate::localsettings::load_online_room_owner_key(&url) else {
+        tracing::debug!("Skipping room chat clear: no local owner key for room");
+        return;
+    };
+    let tid_opt = thread_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if ws_ready
+        && !http_fallback
+        && let Some(handle) = ws_handle
+    {
+        match ws_proto::encode_client_control(&ws_proto::ClientControl::ChatClear {
+            thread_id: tid_opt.clone(),
+            owner_key: owner_key.clone(),
+        }) {
+            Ok(json) => {
+                if handle.send_control_json(json) {
+                    return;
+                }
+                tracing::debug!("WS control channel closed; falling back to HTTP POST /chat/clear");
+            }
+            Err(err) => {
+                tracing::warn!("Failed to encode WS chat_clear frame: {err}");
+                return;
+            }
+        }
+    }
+    let weak_canvas = canvas.downgrade();
+    let clear_url = format!("{url}/chat/clear");
+    let mut obj = serde_json::Map::new();
+    obj.insert("owner_key".to_owned(), Value::String(owner_key));
+    if let Some(tid) = &tid_opt {
+        obj.insert("thread_id".to_owned(), Value::String(tid.clone()));
+    }
+    let payload = Value::Object(obj);
+    glib::spawn_future_local(async move {
+        let Ok((body, _)) = encode_json_body(payload).await else {
+            return;
+        };
+        let agent = build_http_agent();
+        match post_json_status_ok(agent, clear_url, body).await {
+            Ok(()) => {
+                if running.get()
+                    && let Some(canvas) = weak_canvas.upgrade()
+                {
+                    emit_chat_event(&canvas, ChatEvent::Cleared { thread_id: tid_opt });
+                }
+            }
+            Err(err) => {
+                tracing::debug!("HTTP POST /chat/clear failed: {err}");
+            }
+        }
+    });
 }
 
 pub(crate) fn can_undo(canvas: &RnCanvas) -> bool {
@@ -219,6 +746,8 @@ struct CreateRoomResponse {
     room: String,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    chat_owner_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1543,6 +2072,7 @@ async fn run_ws_session(
         }
         *ws_rx = None;
         *ws_ready = false;
+        clear_session_ws(weak_canvas);
     };
 
     let outcome: anyhow::Result<WsLoopOutcome> = async {
@@ -1564,6 +2094,8 @@ async fn run_ws_session(
                 if let Some(canvas) = weak_canvas.upgrade() {
                     if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
                         session.live.attach_ws(handle.clone());
+                        session.ws_handle = Some(handle.clone());
+                        session.ws_ready = false;
                     }
                 }
                 ws_handle = Some(handle);
@@ -1874,6 +2406,7 @@ async fn run_ws_session(
             let mut need_reconnect = false;
             let mut fatal_error: Option<anyhow::Error> = None;
             let mut foreign_batches: Vec<(Vec<ExchangeEvent>, Option<SupersedeKeys>)> = Vec::new();
+            let mut chat_events: Vec<ChatEvent> = Vec::new();
 
             for msg in batch {
                 match msg {
@@ -1915,6 +2448,8 @@ async fn run_ws_session(
                             resync,
                             peers,
                             events,
+                            chat,
+                            chats,
                             ..
                         } => {
                             ever_welcomed = true;
@@ -1932,9 +2467,15 @@ async fn run_ws_session(
                                 {
                                     let (header, redraw) = session.live.on_ws_peers(peers, true);
                                     session.live.on_ws_welcome_ready();
+                                    session.ws_ready = true;
                                     need_title_refresh |= header;
                                     need_redraw |= redraw;
                                 }
+                            }
+                            if !chats.is_empty() {
+                                chat_events.push(ChatEvent::ThreadsSnapshot(chats));
+                            } else if !chat.is_empty() {
+                                chat_events.push(ChatEvent::Snapshot(chat));
                             }
 
                             let has_foreign = events
@@ -2038,6 +2579,20 @@ async fn run_ws_session(
                                     need_resync = true;
                                     break;
                                 }
+                                403 if seq.is_none() => {
+                                    let toast = if message.is_empty() {
+                                        "Очистить или удалить чат комнаты может только её создатель"
+                                    } else {
+                                        "Недостаточно прав для этого действия с чатом комнаты"
+                                    };
+                                    dispatch_warning_toast(weak_canvas, weak_window, toast);
+                                }
+                                400 if seq.is_none() => {
+                                    tracing::warn!(
+                                        %message,
+                                        "Non-fatal WS 400 error (chat/control); keeping session alive"
+                                    );
+                                }
                                 408 | 429 | 500 | 502 | 503 | 504 => {
                                     need_reconnect = true;
                                     break;
@@ -2054,12 +2609,42 @@ async fn run_ws_session(
                             }
                         }
                         ws_proto::ServerControl::Pong => {}
+                        ws_proto::ServerControl::ChatMessage { thread_id, message } => {
+                            let tid = thread_id
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| crate::ai::store::DEFAULT_THREAD_ID.to_owned());
+                            chat_events.push(ChatEvent::Message {
+                                thread_id: tid,
+                                message,
+                            });
+                        }
+                        ws_proto::ServerControl::ChatCleared { thread_id } => {
+                            let tid = thread_id.filter(|s| !s.trim().is_empty());
+                            chat_events.push(ChatEvent::Cleared { thread_id: tid });
+                        }
+                        ws_proto::ServerControl::ChatThreadCreated { thread } => {
+                            chat_events.push(ChatEvent::ThreadCreated(thread));
+                        }
+                        ws_proto::ServerControl::ChatThreadRenamed { thread_id, title } => {
+                            chat_events.push(ChatEvent::ThreadRenamed { thread_id, title });
+                        }
+                        ws_proto::ServerControl::ChatThreadDeleted { thread_id } => {
+                            chat_events.push(ChatEvent::ThreadDeleted { thread_id });
+                        }
                     },
                 }
             }
 
             if let Some(err) = fatal_error {
                 return Err(err);
+            }
+
+            if !chat_events.is_empty()
+                && let Some(canvas) = weak_canvas.upgrade()
+            {
+                for event in chat_events {
+                    emit_chat_event(&canvas, event);
+                }
             }
 
             if need_resync {
@@ -2865,6 +3450,10 @@ async fn start(
         {
             bail!("Некорректный код комнаты");
         }
+        let room_url = format!("{url}/rooms/{token}");
+        if let Some(owner_key) = result.chat_owner_key.as_deref() {
+            crate::localsettings::save_online_room_owner_key(&room_url, owner_key);
+        }
         window.append_wrapper_new_tab(&wrapper);
         let scale = canvas.scale_factor() as f64;
         let mut combined_flags = flags;
@@ -2874,7 +3463,7 @@ async fn start(
         window.handle_widget_flags(combined_flags, &canvas);
         (
             canvas,
-            format!("{url}/rooms/{token}"),
+            room_url,
             final_room_name,
             0,
             initial_image_ids,
@@ -2953,6 +3542,11 @@ async fn start(
         live: live_state,
         state: state.clone(),
         collab_history,
+        ws_handle: None,
+        ws_ready: false,
+        http_fallback: false,
+        nickname: nickname.clone(),
+        cursor_color: cursor_color.clone(),
     }));
     canvas.set_empty(false);
     canvas.set_unsaved_changes(false);
@@ -3010,6 +3604,11 @@ async fn start(
                         return Ok(());
                     }
                     if let Some(canvas) = weak_canvas.upgrade() {
+                        if let Some(session) = canvas.imp().online_session.borrow_mut().as_mut() {
+                            session.http_fallback = true;
+                            session.ws_handle = None;
+                            session.ws_ready = false;
+                        }
                         live::start_http_fallback(
                             &canvas,
                             &url,
@@ -3019,6 +3618,12 @@ async fn start(
                             running.clone(),
                         );
                     }
+                    glib::spawn_future_local(fetch_http_chat_snapshot(
+                        agent.clone(),
+                        url.clone(),
+                        weak_canvas.clone(),
+                        running.clone(),
+                    ));
                     run_http_session(
                         &agent,
                         &url,

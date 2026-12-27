@@ -22,7 +22,7 @@ use notify::EventKind;
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify_debouncer_full::notify;
 use once_cell::sync::Lazy;
-use p2d::bounding_volume::Aabb;
+use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
 use rnote_compose::Color;
 use rnote_compose::ext::AabbExt;
@@ -35,7 +35,31 @@ use rnote_engine::pens::pensconfig::shaperconfig::ShaperStyle;
 use rnote_engine::{Engine, WidgetFlags};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
+
+pub(super) struct AiCaptureState {
+    start: Option<Vector2>,
+    current: Option<Vector2>,
+    on_done: Rc<dyn Fn(Option<AiCapturedRegion>)>,
+}
+
+impl std::fmt::Debug for AiCaptureState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiCaptureState")
+            .field("start", &self.start)
+            .field("current", &self.current)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AiCapturedRegion {
+    pub(crate) png_bytes: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) extracted_text: Option<String>,
+}
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
@@ -85,6 +109,7 @@ mod imp {
         pub(crate) drawing_cursor_enabled: Cell<bool>,
         pub(crate) cursor_surface_pos: Cell<Option<Vector2>>,
         pub(crate) online_pointer_down: Cell<bool>,
+        pub(super) ai_capture: RefCell<Option<AiCaptureState>>,
 
         pub(crate) engine: RefCell<Engine>,
         pub(crate) online_session: RefCell<Option<crate::collaboration::OnlineSession>>,
@@ -187,6 +212,7 @@ mod imp {
                 drawing_cursor_enabled: Cell::new(false),
                 cursor_surface_pos: Cell::new(None),
                 online_pointer_down: Cell::new(false),
+                ai_capture: RefCell::new(None),
 
                 engine: RefCell::new(engine),
                 online_session: RefCell::new(None),
@@ -544,7 +570,11 @@ mod imp {
                     .borrow()
                     .draw_to_gtk_snapshot(snapshot, obj.bounds())?;
                 crate::collaboration::live::draw(&obj, snapshot)?;
-                obj.draw_cursor_ring(snapshot);
+                if self.ai_capture.borrow().is_none() {
+                    obj.draw_cursor_ring(snapshot);
+                } else {
+                    obj.draw_ai_capture_overlay(snapshot, clip_bounds);
+                }
                 Ok(())
             })();
 
@@ -661,9 +691,101 @@ mod imp {
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |_, key, _raw, modifier| {
+                    if key == gdk::Key::Escape && canvas.is_ai_region_capture_active() {
+                        canvas.cancel_ai_region_capture();
+                        return glib::Propagation::Stop;
+                    }
                     super::input::handle_key_controller_key_pressed(&canvas, key, modifier)
                 }
             ));
+
+            // Dedicated AI region screenshot capture controllers (capture phase; never touches Rnote Selector)
+            let ai_capture_drag = gtk4::GestureDrag::builder()
+                .name("ai_capture_drag")
+                .button(gdk::BUTTON_PRIMARY)
+                .propagation_phase(PropagationPhase::Capture)
+                .build();
+            ai_capture_drag.connect_drag_begin(clone!(
+                #[weak(rename_to=canvas)]
+                obj,
+                move |gesture, x, y| {
+                    let mut guard = canvas.imp().ai_capture.borrow_mut();
+                    if let Some(state) = guard.as_mut() {
+                        let p = Vector2::new(x, y);
+                        state.start = Some(p);
+                        state.current = Some(p);
+                        drop(guard);
+                        gesture.set_state(gtk4::EventSequenceState::Claimed);
+                        canvas.grab_focus();
+                        canvas.queue_draw();
+                    }
+                }
+            ));
+            ai_capture_drag.connect_drag_update(clone!(
+                #[weak(rename_to=canvas)]
+                obj,
+                move |_, dx, dy| {
+                    let mut guard = canvas.imp().ai_capture.borrow_mut();
+                    if let Some(state) = guard.as_mut()
+                        && let Some(start) = state.start
+                    {
+                        state.current = Some(start + Vector2::new(dx, dy));
+                        drop(guard);
+                        canvas.queue_draw();
+                    }
+                }
+            ));
+            ai_capture_drag.connect_drag_end(clone!(
+                #[weak(rename_to=canvas)]
+                obj,
+                move |_, dx, dy| {
+                    let rect_opt = {
+                        let mut guard = canvas.imp().ai_capture.borrow_mut();
+                        let Some(state) = guard.as_mut() else {
+                            return;
+                        };
+                        let Some(start) = state.start else {
+                            return;
+                        };
+                        let end = start + Vector2::new(dx, dy);
+                        let x0 = start.x.min(end.x);
+                        let y0 = start.y.min(end.y);
+                        let w = (end.x - start.x).abs();
+                        let h = (end.y - start.y).abs();
+                        Some(graphene::Rect::new(x0 as f32, y0 as f32, w as f32, h as f32))
+                    };
+                    if let Some(rect) = rect_opt {
+                        canvas.finish_ai_region_capture(rect);
+                    }
+                }
+            ));
+            ai_capture_drag.connect_cancel(clone!(
+                #[weak(rename_to=canvas)]
+                obj,
+                move |_, _| {
+                    if canvas.is_ai_region_capture_active() {
+                        canvas.cancel_ai_region_capture();
+                    }
+                }
+            ));
+            obj.add_controller(ai_capture_drag);
+
+            let ai_capture_cancel_click = gtk4::GestureClick::builder()
+                .name("ai_capture_cancel_click")
+                .button(gdk::BUTTON_SECONDARY)
+                .propagation_phase(PropagationPhase::Capture)
+                .build();
+            ai_capture_cancel_click.connect_pressed(clone!(
+                #[weak(rename_to=canvas)]
+                obj,
+                move |gesture, _, _, _| {
+                    if canvas.is_ai_region_capture_active() {
+                        gesture.set_state(gtk4::EventSequenceState::Claimed);
+                        canvas.cancel_ai_region_capture();
+                    }
+                }
+            ));
+            obj.add_controller(ai_capture_cancel_click);
 
             self.key_controller.connect_key_released(clone!(
                 #[weak(rename_to=canvas)]
@@ -1332,6 +1454,228 @@ impl RnCanvas {
                 let _ = cx.stroke();
                 cx.set_dash(&[], 0.0);
             }
+        }
+    }
+
+    pub(crate) fn is_ai_region_capture_active(&self) -> bool {
+        self.imp().ai_capture.borrow().is_some()
+    }
+
+    pub(crate) fn begin_ai_region_capture(
+        &self,
+        on_done: impl Fn(Option<AiCapturedRegion>) + 'static,
+    ) {
+        if let Some(prev) = self.imp().ai_capture.replace(Some(AiCaptureState {
+            start: None,
+            current: None,
+            on_done: Rc::new(on_done),
+        })) {
+            (prev.on_done)(None);
+        }
+        self.set_cursor_from_name(Some("crosshair"));
+        self.grab_focus();
+        self.queue_draw();
+    }
+
+    pub(crate) fn cancel_ai_region_capture(&self) {
+        let Some(state) = self.imp().ai_capture.take() else {
+            return;
+        };
+        let regular = self.imp().regular_cursor.borrow().clone();
+        self.set_cursor(Some(&regular));
+        self.queue_draw();
+        (state.on_done)(None);
+    }
+
+    fn finish_ai_region_capture(&self, rect: graphene::Rect) {
+        let Some(state) = self.imp().ai_capture.take() else {
+            return;
+        };
+        let regular = self.imp().regular_cursor.borrow().clone();
+        self.set_cursor(Some(&regular));
+        self.queue_draw();
+
+        if rect.width() < 8.0 || rect.height() < 8.0 {
+            (state.on_done)(None);
+            return;
+        }
+        match self.capture_surface_rect_png(rect, 2048) {
+            Ok(region) => (state.on_done)(Some(region)),
+            Err(err) => {
+                error!("Failed to capture AI region screenshot: {err:?}");
+                (state.on_done)(None);
+            }
+        }
+    }
+
+    /// Renders the exact local canvas appearance (paper, grid, colors, images, strokes)
+    /// for `rect` in canvas surface coordinates into a PNG byte buffer.
+    pub(crate) fn capture_surface_rect_png(
+        &self,
+        rect: graphene::Rect,
+        max_px: u32,
+    ) -> anyhow::Result<AiCapturedRegion> {
+        let canvas_bounds = self.bounds();
+        let clamped_x0 = f64::from(rect.x()).max(canvas_bounds.mins.x);
+        let clamped_y0 = f64::from(rect.y()).max(canvas_bounds.mins.y);
+        let clamped_x1 = f64::from(rect.x() + rect.width()).min(canvas_bounds.maxs.x);
+        let clamped_y1 = f64::from(rect.y() + rect.height()).min(canvas_bounds.maxs.y);
+        let w = (clamped_x1 - clamped_x0).max(1.0);
+        let h = (clamped_y1 - clamped_y0).max(1.0);
+        let capture_rect =
+            graphene::Rect::new(clamped_x0 as f32, clamped_y0 as f32, w as f32, h as f32);
+
+        let snap = gtk4::Snapshot::new();
+        let extracted_text = {
+            let engine = self.imp().engine.borrow();
+            engine.draw_to_gtk_snapshot(&snap, canvas_bounds)?;
+            // Extract text from any TextStrokes intersecting the captured region.
+            use rnote_compose::shapes::Shapeable;
+            let surface_aabb = Aabb::new_positive(
+                Vector2::new(clamped_x0, clamped_y0),
+                Vector2::new(clamped_x1, clamped_y1),
+            );
+            let doc_rect = engine.camera.transform_inv_bounds(surface_aabb);
+            let mut texts = Vec::new();
+            for layered in engine.extract_document_content().strokes {
+                if let rnote_engine::strokes::Stroke::TextStroke(ts) = layered.stroke.as_ref()
+                    && ts.bounds().intersects(&doc_rect)
+                {
+                    let trimmed = ts.text.trim();
+                    if !trimmed.is_empty() {
+                        texts.push(trimmed.to_owned());
+                    }
+                }
+            }
+            if texts.is_empty() {
+                None
+            } else {
+                Some(texts.join("\n"))
+            }
+        };
+
+        let node = snap
+            .to_node()
+            .ok_or_else(|| anyhow::anyhow!("Пустой узел рендера холста"))?;
+        let renderer = self
+            .native()
+            .and_then(|n| n.renderer())
+            .ok_or_else(|| anyhow::anyhow!("Рендерер GTK недоступен"))?;
+        let texture = renderer.render_texture(&node, Some(&capture_rect));
+        let raw_png = texture.save_to_png_bytes().to_vec();
+
+        let (final_png, out_w, out_h) = {
+            let img = image::load_from_memory_with_format(&raw_png, image::ImageFormat::Png)?;
+            if img.width() > max_px || img.height() > max_px {
+                let resized =
+                    img.resize(max_px, max_px, image::imageops::FilterType::Lanczos3);
+                let mut buf = std::io::Cursor::new(Vec::new());
+                resized.write_to(&mut buf, image::ImageFormat::Png)?;
+                (buf.into_inner(), resized.width(), resized.height())
+            } else {
+                (raw_png, img.width(), img.height())
+            }
+        };
+
+        Ok(AiCapturedRegion {
+            png_bytes: final_png,
+            width: out_w,
+            height: out_h,
+            extracted_text,
+        })
+    }
+
+    fn draw_ai_capture_overlay(&self, snapshot: &gtk4::Snapshot, clip_bounds: Aabb) {
+        let guard = self.imp().ai_capture.borrow();
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        let accent = adw::StyleManager::default().accent_color_rgba();
+        let ar = f64::from(accent.red());
+        let ag = f64::from(accent.green());
+        let ab = f64::from(accent.blue());
+        let clip_rect = graphene::Rect::from_p2d_aabb(clip_bounds);
+        let cx = snapshot.append_cairo(&clip_rect);
+
+        if let (Some(start), Some(curr)) = (state.start, state.current) {
+            let x = start.x.min(curr.x);
+            let y = start.y.min(curr.y);
+            let w = (curr.x - start.x).abs();
+            let h = (curr.y - start.y).abs();
+
+            // Dim outside the dragged region using even-odd fill rule.
+            cx.new_path();
+            cx.rectangle(
+                clip_bounds.mins.x,
+                clip_bounds.mins.y,
+                clip_bounds.extents().x,
+                clip_bounds.extents().y,
+            );
+            cx.rectangle(x, y, w, h);
+            cx.set_fill_rule(cairo::FillRule::EvenOdd);
+            cx.set_source_rgba(0.0, 0.0, 0.0, 0.24);
+            let _ = cx.fill();
+
+            if w >= 1.0 && h >= 1.0 {
+                // Semi-transparent accent fill inside the region.
+                cx.new_path();
+                cx.rectangle(x, y, w, h);
+                cx.set_source_rgba(ar, ag, ab, 0.16);
+                let _ = cx.fill();
+
+                // Subtle contrast halo under dashed accent border for any background.
+                cx.set_dash(&[6.0, 4.0], 0.0);
+                cx.new_path();
+                cx.rectangle(x, y, w, h);
+                cx.set_source_rgba(1.0, 1.0, 1.0, 0.65);
+                cx.set_line_width(3.2);
+                let _ = cx.stroke();
+
+                cx.new_path();
+                cx.rectangle(x, y, w, h);
+                cx.set_source_rgba(ar, ag, ab, 0.96);
+                cx.set_line_width(2.0);
+                let _ = cx.stroke();
+                cx.set_dash(&[], 0.0);
+
+                // Compact dimension badge below bottom-right corner.
+                let label = format!("{} × {} px", w.round() as i32, h.round() as i32);
+                cx.set_font_size(11.0);
+                if let Ok(ext) = cx.text_extents(&label) {
+                    let bw = ext.width() + 12.0;
+                    let bh = ext.height() + 8.0;
+                    let bx = (x + w - bw).max(clip_bounds.mins.x + 6.0);
+                    let mut by = y + h + 6.0;
+                    if by + bh > clip_bounds.maxs.y - 6.0 {
+                        by = (y - bh - 6.0).max(clip_bounds.mins.y + 6.0);
+                    }
+                    let r = 5.0;
+                    let tau = std::f64::consts::TAU;
+                    cx.new_path();
+                    cx.arc(bx + r, by + r, r, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+                    cx.arc(bx + bw - r, by + r, r, 1.5 * std::f64::consts::PI, tau);
+                    cx.arc(bx + bw - r, by + bh - r, r, 0.0, 0.5 * std::f64::consts::PI);
+                    cx.arc(bx + r, by + bh - r, r, 0.5 * std::f64::consts::PI, std::f64::consts::PI);
+                    cx.close_path();
+                    cx.set_source_rgba(ar, ag, ab, 0.92);
+                    let _ = cx.fill();
+
+                    cx.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                    cx.move_to(bx + 6.0, by + bh - 5.0);
+                    let _ = cx.show_text(&label);
+                }
+            }
+        } else {
+            // Subtle veil + hint while awaiting first drag.
+            cx.new_path();
+            cx.rectangle(
+                clip_bounds.mins.x,
+                clip_bounds.mins.y,
+                clip_bounds.extents().x,
+                clip_bounds.extents().y,
+            );
+            cx.set_source_rgba(ar, ag, ab, 0.05);
+            let _ = cx.fill();
         }
     }
 

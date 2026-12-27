@@ -78,6 +78,12 @@
               </object>
             </child>
             <child>
+              <object class="GtkToggleButton" id="ai_chat_toggle">
+                <property name="icon-name">chat-message-new-symbolic</property>
+                <property name="tooltip-text">ИИ-чат (Ctrl+Alt+A)</property>
+              </object>
+            </child>
+            <child>
               <object class="GtkToggleButton" id="right_sidebar_reveal_toggle">
                 <property name="icon_name">sidebar-reveal-symbolic</property>
                 <property name="tooltip_text" translatable="yes">Show/Hide Sidebar</property>
