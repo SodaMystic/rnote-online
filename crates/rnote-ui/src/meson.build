@@ -37,6 +37,10 @@ run_command(
 
 rnote_ui_sources = files(
     'ai/context.rs',
+    'ai/flashcards.rs',
+    'ai/flashcards/anki_html.rs',
+    'ai/flashcards/grading.rs',
+    'ai/flashcards/import.rs',
     'ai/latex.rs',
     'ai/markdown.rs',
     'ai/mod.rs',

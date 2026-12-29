@@ -27,9 +27,8 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
     let mut quote_lines: Vec<&str> = Vec::new();
     let mut code_lines: Vec<&str> = Vec::new();
     let mut math_lines: Vec<String> = Vec::new();
-    let mut in_code = false;
+    let mut fence = None;
     let mut code_lang: Option<String> = None;
-    let mut fence_len = 0usize;
     let mut math_close: Option<&'static str> = None;
 
     let flush_prose = |lines: &mut Vec<&str>, out: &mut Vec<MdBlock>| {
@@ -75,16 +74,16 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
         let line = lines[i];
         let trimmed_start = line.trim_start();
 
-        if in_code {
-            let backticks = count_leading_backticks(trimmed_start);
-            if backticks >= fence_len && trimmed_start[backticks..].trim().is_empty() {
+        if let Some((marker, len)) = fence {
+            if code_fence(line).is_some_and(|(end, count, rest)| {
+                end == marker && count >= len && rest.is_empty()
+            }) {
                 blocks.push(MdBlock::Code {
                     lang: code_lang.take(),
                     code: code_lines.join("\n"),
                 });
                 code_lines.clear();
-                in_code = false;
-                fence_len = 0;
+                fence = None;
             } else {
                 code_lines.push(line);
             }
@@ -111,14 +110,11 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        let backticks = count_leading_backticks(trimmed_start);
-        if backticks >= 3 {
+        if let Some((marker, len, lang_part)) = code_fence(line) {
             flush_prose(&mut prose_lines, &mut blocks);
             flush_quote(&mut quote_lines, &mut blocks);
-            let lang_part = trimmed_start[backticks..].trim();
             code_lang = (!lang_part.is_empty()).then(|| lang_part.to_owned());
-            fence_len = backticks;
-            in_code = true;
+            fence = Some((marker, len));
             i += 1;
             continue;
         }
@@ -179,7 +175,7 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
                 let row_line = lines[i];
                 let row_trimmed = row_line.trim_start();
                 if row_trimmed.is_empty()
-                    || count_leading_backticks(row_trimmed) >= 3
+                    || code_fence(row_line).is_some()
                     || row_trimmed.starts_with("$$")
                     || row_trimmed.starts_with("\\[")
                     || row_trimmed.starts_with('>')
@@ -223,7 +219,7 @@ pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
         i += 1;
     }
 
-    if in_code {
+    if fence.is_some() {
         blocks.push(MdBlock::Code {
             lang: code_lang,
             code: code_lines.join("\n"),
@@ -391,8 +387,14 @@ fn parse_table_delimiter_row(line: &str) -> Option<Vec<TableAlign>> {
     (!alignments.is_empty()).then_some(alignments)
 }
 
-fn count_leading_backticks(s: &str) -> usize {
-    s.bytes().take_while(|&b| b == b'`').count()
+pub(super) fn code_fence(line: &str) -> Option<(u8, usize, &str)> {
+    let line = line.trim_start();
+    let marker = *line.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let count = line.bytes().take_while(|&byte| byte == marker).count();
+    (count >= 3).then(|| (marker, count, line[count..].trim()))
 }
 
 fn escape_markup(s: &str) -> String {
@@ -523,7 +525,7 @@ fn find_inline_paren_math(after_open: &str) -> Option<(&str, usize)> {
     None
 }
 
-fn skip_inline_atom(s: &str, i: usize) -> Option<usize> {
+pub(super) fn skip_inline_atom(s: &str, i: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes[i] == b'`' {
         if let Some(end) = s[i + 1..].find('`') {

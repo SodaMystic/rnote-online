@@ -22,12 +22,14 @@ base64 = { workspace = true }
 blocking = { workspace = true }
 cairo-rs = { workspace = true }
 chrono = { workspace = true }
+csv = "1.4"
 flate2 = { workspace = true }
 fs_extra = { workspace = true }
 futures = { workspace = true }
 gettext-rs = { workspace = true }
 gtk4 = { workspace = true }
 hayro = { workspace = true }
+html5ever = "0.39"
 ijson = { workspace = true }
 image = { workspace = true }
 itertools = { workspace = true }

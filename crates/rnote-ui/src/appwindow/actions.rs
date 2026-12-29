@@ -38,6 +38,7 @@ impl RnAppWindow {
     /// `action.change_state(<request>)`
     pub(crate) fn setup_actions(&self) {
         crate::collaboration::setup_actions(self);
+        crate::ai::flashcards::setup_action(self);
         let action_open_settings = gio::SimpleAction::new("open-settings", None);
         self.add_action(&action_open_settings);
         let action_about = gio::SimpleAction::new("about", None);

@@ -253,6 +253,14 @@ impl RnAppWindow {
         self.imp().ai_split_view.get()
     }
 
+    pub(crate) fn ai_profile(&self) -> Option<crate::ai::provider::AiProviderProfile> {
+        self.imp()
+            .ai_controller
+            .borrow()
+            .as_ref()
+            .map(|controller| controller.active_profile())
+    }
+
     pub(crate) fn sidebar(&self) -> RnSidebar {
         self.imp().sidebar.get()
     }

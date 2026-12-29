@@ -1,4 +1,5 @@
 pub(crate) mod context;
+pub(crate) mod flashcards;
 pub(crate) mod latex;
 pub(crate) mod markdown;
 pub(crate) mod panel;

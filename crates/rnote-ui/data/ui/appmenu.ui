@@ -30,6 +30,12 @@
         </section>
         <section>
           <item>
+            <attribute name="label">Карточки для повторения…</attribute>
+            <attribute name="action">win.flashcards</attribute>
+          </item>
+        </section>
+        <section>
+          <item>
             <attribute name="custom">app_uicontrols_attr</attribute>
           </item>
         </section>

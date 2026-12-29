@@ -483,7 +483,7 @@ fn make_rule_block() -> gtk4::Separator {
         .build()
 }
 
-fn render_markdown_into(
+pub(super) fn render_markdown_into(
     target: &gtk4::Box,
     window: &glib::WeakRef<RnAppWindow>,
     text: &str,
@@ -1559,7 +1559,7 @@ impl AiChatController {
         *self.pending_region.borrow_mut() = region;
     }
 
-    fn active_profile(&self) -> AiProviderProfile {
+    pub(crate) fn active_profile(&self) -> AiProviderProfile {
         let profiles = self.profiles.borrow();
         let active_id = self.active_profile_id.borrow();
         profiles

@@ -4,13 +4,14 @@
 //! (e.g. when running `target/debug/rnote` directly without `meson`/Flatpak), and
 //! also stores client-only online preferences such as the server history.
 
+use crate::ai::flashcards::Flashcard;
 use crate::{RnAppWindow, env};
 use adw::prelude::*;
 use gtk4::{gdk, glib, glib::clone, subclass::prelude::*};
 use rnote_engine::{document::DocumentConfig, engine::EngineConfig, pens::PenMode};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -106,6 +107,9 @@ pub(crate) struct LocalSettings {
     #[serde(default)]
     ai_thread_owner_keys: BTreeMap<String, String>,
 
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    flashcards: Vec<Flashcard>,
+
     pub(crate) minimap_corner: String,
     pub(crate) minimap_width: i32,
 }
@@ -168,6 +172,7 @@ impl Default for LocalSettings {
             ai_text_font_size: DEFAULT_AI_TEXT_FONT_SIZE,
             ai_latex_font_size: DEFAULT_AI_LATEX_FONT_SIZE,
             ai_thread_owner_keys: BTreeMap::new(),
+            flashcards: Vec::new(),
 
             minimap_corner: "bottom-right".to_owned(),
             minimap_width: 160,
@@ -375,6 +380,38 @@ fn update_local_settings(update: impl FnOnce(&mut LocalSettings) -> bool) -> any
         save_to_path(&path, &settings)?;
     }
     Ok(())
+}
+
+pub(crate) fn load_flashcards() -> Vec<Flashcard> {
+    settings_file_path()
+        .map(|path| load_from_path(&path).flashcards)
+        .unwrap_or_default()
+}
+
+pub(crate) fn add_flashcard(card: Flashcard) -> anyhow::Result<()> {
+    update_local_settings(move |settings| {
+        settings.flashcards.push(card);
+        true
+    })
+}
+
+pub(crate) fn import_flashcards(cards: Vec<Flashcard>) -> anyhow::Result<(Vec<Flashcard>, usize)> {
+    let mut result = (Vec::new(), 0);
+    update_local_settings(|settings| {
+        let deck = &mut settings.flashcards;
+        let old_len = deck.len();
+        let mut seen: HashSet<_> = deck.iter().collect();
+        let mut added = Vec::new();
+        for card in &cards {
+            if seen.insert(card) {
+                added.push(card.clone());
+            }
+        }
+        deck.extend(added);
+        result = (deck.clone(), deck.len() - old_len);
+        result.1 > 0
+    })?;
+    Ok(result)
 }
 
 pub(crate) fn load_online_server_history() -> Vec<String> {
