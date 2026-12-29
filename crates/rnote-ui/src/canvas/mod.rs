@@ -110,6 +110,7 @@ mod imp {
         pub(crate) cursor_surface_pos: Cell<Option<Vector2>>,
         pub(crate) online_pointer_down: Cell<bool>,
         pub(super) ai_capture: RefCell<Option<AiCaptureState>>,
+        pub(super) flashcard_zone: Cell<Option<Aabb>>,
 
         pub(crate) engine: RefCell<Engine>,
         pub(crate) online_session: RefCell<Option<crate::collaboration::OnlineSession>>,
@@ -213,6 +214,7 @@ mod imp {
                 cursor_surface_pos: Cell::new(None),
                 online_pointer_down: Cell::new(false),
                 ai_capture: RefCell::new(None),
+                flashcard_zone: Cell::new(None),
 
                 engine: RefCell::new(engine),
                 online_session: RefCell::new(None),
@@ -570,6 +572,7 @@ mod imp {
                     .borrow()
                     .draw_to_gtk_snapshot(snapshot, obj.bounds())?;
                 crate::collaboration::live::draw(&obj, snapshot)?;
+                obj.draw_flashcard_zone_overlay(snapshot, clip_bounds);
                 if self.ai_capture.borrow().is_none() {
                     obj.draw_cursor_ring(snapshot);
                 } else {
@@ -1583,6 +1586,177 @@ impl RnCanvas {
             height: out_h,
             extracted_text,
         })
+    }
+
+    pub(crate) fn set_flashcard_zone(&self, zone: Option<Aabb>) {
+        self.imp().flashcard_zone.set(zone);
+        self.queue_draw();
+    }
+
+    pub(crate) fn flashcard_zone(&self) -> Option<Aabb> {
+        self.imp().flashcard_zone.get()
+    }
+
+    /// Computes a comfortable default document-space answer zone in the visible viewport,
+    /// positioned to avoid overlapping the right-centered flashcard HUD and top/bottom toolbars.
+    pub(crate) fn compute_default_flashcard_zone(&self, right_reserved_px: f64) -> Option<Aabb> {
+        let bounds = self.bounds();
+        let w = bounds.extents().x;
+        let h = bounds.extents().y;
+        if w < 64.0 || h < 64.0 {
+            return None;
+        }
+
+        let top_reserved = 88.0;
+        let bottom_reserved = 96.0;
+        let left_pad = 84.0;
+        let hud_gap = 28.0;
+        let avail_left_w = w - right_reserved_px - hud_gap - left_pad;
+
+        let (x0, y0, box_w, box_h) = if avail_left_w >= 320.0 {
+            let avail_h = (h - top_reserved - bottom_reserved).max(160.0);
+            let bw = (avail_left_w * 0.86).clamp(300.0, 740.0).min(avail_left_w);
+            let bh = (avail_h * 0.72).clamp(220.0, 480.0).min(avail_h);
+            let x = left_pad + (avail_left_w - bw) * 0.5;
+            let y = top_reserved + (avail_h - bh) * 0.5;
+            (x, y, bw, bh)
+        } else {
+            let avail_w = (w - 64.0).max(160.0);
+            let avail_h = (h - top_reserved - bottom_reserved).max(160.0);
+            let bw = (avail_w * 0.72).clamp(240.0, 620.0).min(avail_w);
+            let bh = (avail_h * 0.62).clamp(180.0, 400.0).min(avail_h);
+            let x = 32.0 + (avail_w - bw) * 0.5;
+            let y = top_reserved + (avail_h - bh) * 0.5;
+            (x, y, bw, bh)
+        };
+
+        let surface_aabb = Aabb::new_positive(
+            Vector2::new(bounds.mins.x + x0, bounds.mins.y + y0),
+            Vector2::new(bounds.mins.x + x0 + box_w, bounds.mins.y + y0 + box_h),
+        );
+        Some(self.engine_ref().camera.transform_inv_bounds(surface_aabb))
+    }
+
+    /// Computes a spacious document-space answer zone centered in the current viewport.
+    pub(crate) fn compute_centered_flashcard_zone(&self) -> Option<Aabb> {
+        let bounds = self.bounds();
+        let w = bounds.extents().x;
+        let h = bounds.extents().y;
+        if w < 64.0 || h < 64.0 {
+            return None;
+        }
+        let bw = (w * 0.62).clamp(280.0, 740.0).min((w - 48.0).max(64.0));
+        let bh = (h * 0.54).clamp(200.0, 480.0).min((h - 140.0).max(64.0));
+        let cx = bounds.mins.x + w * 0.5;
+        let cy = bounds.mins.y + h * 0.5;
+        let surface_aabb = Aabb::new_positive(
+            Vector2::new(cx - bw * 0.5, cy - bh * 0.5),
+            Vector2::new(cx + bw * 0.5, cy + bh * 0.5),
+        );
+        Some(self.engine_ref().camera.transform_inv_bounds(surface_aabb))
+    }
+
+    pub(crate) fn flashcard_zone_stroke_keys(
+        &self,
+        zone: Aabb,
+    ) -> Vec<rnote_engine::store::StrokeKey> {
+        self.engine_ref().stroke_keys_intersecting_bounds(zone)
+    }
+
+    /// Captures the exact WYSIWYG canvas rendering of a document-space rectangle
+    /// (excluding the dashed flashcard zone overlay).
+    pub(crate) fn capture_doc_rect_png(
+        &self,
+        doc_rect: Aabb,
+        max_px: u32,
+    ) -> anyhow::Result<AiCapturedRegion> {
+        let surface_aabb = self.engine_ref().camera.transform_bounds(doc_rect);
+        let canvas_bounds = self.bounds();
+        let vis_x0 = surface_aabb.mins.x.max(canvas_bounds.mins.x);
+        let vis_y0 = surface_aabb.mins.y.max(canvas_bounds.mins.y);
+        let vis_x1 = surface_aabb.maxs.x.min(canvas_bounds.maxs.x);
+        let vis_y1 = surface_aabb.maxs.y.min(canvas_bounds.maxs.y);
+        if vis_x1 - vis_x0 < 16.0 || vis_y1 - vis_y0 < 16.0 {
+            return Err(anyhow::anyhow!(
+                "Поле ответа вне экрана — вернитесь к нему или нажмите «Поле сюда»."
+            ));
+        }
+        self.capture_surface_rect_png(graphene::Rect::from_p2d_aabb(surface_aabb), max_px)
+    }
+
+    fn draw_flashcard_zone_overlay(&self, snapshot: &gtk4::Snapshot, clip_bounds: Aabb) {
+        let Some(doc_zone) = self.imp().flashcard_zone.get() else {
+            return;
+        };
+        let surface_zone = self.engine_ref().camera.transform_bounds(doc_zone);
+        if !surface_zone.intersects(&clip_bounds) {
+            return;
+        }
+        let x = surface_zone.mins.x;
+        let y = surface_zone.mins.y;
+        let w = surface_zone.extents().x;
+        let h = surface_zone.extents().y;
+        if w < 6.0 || h < 6.0 {
+            return;
+        }
+
+        let accent = adw::StyleManager::default().accent_color_rgba();
+        let ar = f64::from(accent.red());
+        let ag = f64::from(accent.green());
+        let ab = f64::from(accent.blue());
+        let clip_rect = graphene::Rect::from_p2d_aabb(clip_bounds);
+        let cx = snapshot.append_cairo(&clip_rect);
+
+        let r = 12.0_f64.min(w * 0.25).min(h * 0.25);
+        let tau = std::f64::consts::TAU;
+        let trace_rounded = |cx: &cairo::Context, rx: f64, ry: f64, rw: f64, rh: f64, rr: f64| {
+            cx.new_path();
+            cx.arc(rx + rr, ry + rr, rr, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+            cx.arc(rx + rw - rr, ry + rr, rr, 1.5 * std::f64::consts::PI, tau);
+            cx.arc(rx + rw - rr, ry + rh - rr, rr, 0.0, 0.5 * std::f64::consts::PI);
+            cx.arc(rx + rr, ry + rh - rr, rr, 0.5 * std::f64::consts::PI, std::f64::consts::PI);
+            cx.close_path();
+        };
+
+        // Subtle translucent tint so paper and grid stay clear.
+        trace_rounded(&cx, x, y, w, h, r);
+        cx.set_source_rgba(ar, ag, ab, 0.035);
+        let _ = cx.fill();
+
+        // Soft contrast halo under dashed accent border so it reads on both dark and light paper.
+        cx.set_dash(&[8.0, 6.0], 0.0);
+        trace_rounded(&cx, x, y, w, h, r);
+        cx.set_source_rgba(1.0, 1.0, 1.0, 0.32);
+        cx.set_line_width(3.0);
+        let _ = cx.stroke();
+
+        trace_rounded(&cx, x, y, w, h, r);
+        cx.set_source_rgba(ar, ag, ab, 0.85);
+        cx.set_line_width(1.8);
+        let _ = cx.stroke();
+        cx.set_dash(&[], 0.0);
+
+        // Compact corner badge labeling the answer zone.
+        if w >= 120.0 && h >= 44.0 {
+            let label = "Поле ответа — пишите от руки";
+            cx.set_font_size(11.5);
+            if let Ok(ext) = cx.text_extents(label) {
+                let bw = ext.width() + 16.0;
+                let bh = ext.height() + 10.0;
+                if bw + 16.0 <= w {
+                    let bx = x + 12.0;
+                    let by = (y - bh * 0.5).max(clip_bounds.mins.y + 4.0);
+                    let br = (bh * 0.5).min(8.0);
+                    trace_rounded(&cx, bx, by, bw, bh, br);
+                    cx.set_source_rgba(ar, ag, ab, 0.92);
+                    let _ = cx.fill();
+
+                    cx.set_source_rgba(1.0, 1.0, 1.0, 0.98);
+                    cx.move_to(bx + 8.0, by + bh - 5.5);
+                    let _ = cx.show_text(label);
+                }
+            }
+        }
     }
 
     fn draw_ai_capture_overlay(&self, snapshot: &gtk4::Snapshot, clip_bounds: Aabb) {

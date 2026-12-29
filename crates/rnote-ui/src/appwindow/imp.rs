@@ -58,6 +58,7 @@ pub(crate) struct RnAppWindow {
     pub(crate) overlays: TemplateChild<RnOverlays>,
 
     pub(crate) ai_controller: RefCell<Option<Rc<crate::ai::AiChatController>>>,
+    pub(crate) flashcard_hud: RefCell<Option<Rc<crate::ai::flashcards::FlashcardHud>>>,
 }
 
 impl Default for RnAppWindow {
@@ -97,6 +98,7 @@ impl Default for RnAppWindow {
             overlays: TemplateChild::<RnOverlays>::default(),
 
             ai_controller: RefCell::new(None),
+            flashcard_hud: RefCell::new(None),
         }
     }
 }

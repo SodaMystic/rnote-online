@@ -261,6 +261,12 @@ impl RnAppWindow {
             .map(|controller| controller.active_profile())
     }
 
+    pub(crate) fn on_flashcards_active_canvas_changed(&self, canvas: Option<&RnCanvas>) {
+        if let Some(hud) = self.imp().flashcard_hud.borrow().as_ref().cloned() {
+            hud.on_active_canvas_changed(canvas);
+        }
+    }
+
     pub(crate) fn sidebar(&self) -> RnSidebar {
         self.imp().sidebar.get()
     }

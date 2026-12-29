@@ -107,6 +107,10 @@ impl RnOverlays {
         glib::Object::new()
     }
 
+    pub(crate) fn toolbar_overlay(&self) -> Overlay {
+        self.imp().toolbar_overlay.get()
+    }
+
     pub(crate) fn penpicker(&self) -> RnPenPicker {
         self.imp().penpicker.get()
     }
@@ -244,6 +248,7 @@ impl RnOverlays {
             move |_| {
                 let canvas = appwindow.active_tab_canvas();
                 appwindow.overlays().minimap().set_canvas(canvas.as_ref());
+                appwindow.on_flashcards_active_canvas_changed(canvas.as_ref());
                 let Some(canvas) = canvas else {
                     return;
                 };

@@ -841,6 +841,26 @@ impl Engine {
             | self.update_rendering_current_viewport()
     }
 
+    /// Returns all non-trashed stroke keys whose bounds intersect `bounds`.
+    pub fn stroke_keys_intersecting_bounds(&self, bounds: Aabb) -> Vec<crate::store::StrokeKey> {
+        self.store
+            .stroke_keys_as_rendered_intersecting_bounds(bounds)
+    }
+
+    /// Trashes the specified strokes, recording an undo step and updating rendering.
+    pub fn trash_strokes_by_keys(&mut self, keys: &[crate::store::StrokeKey]) -> WidgetFlags {
+        if keys.is_empty() {
+            return WidgetFlags::default();
+        }
+        self.store.set_trashed_keys(keys, true);
+        let mut flags = self.current_pen_update_state()
+            | self.doc_resize_autoexpand()
+            | self.record(Instant::now())
+            | self.update_rendering_current_viewport();
+        flags.store_modified = true;
+        flags
+    }
+
     pub fn nothing_selected(&self) -> bool {
         self.store.selection_keys_unordered().is_empty()
     }

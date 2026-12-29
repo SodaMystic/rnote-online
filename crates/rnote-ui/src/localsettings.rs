@@ -395,6 +395,21 @@ pub(crate) fn add_flashcard(card: Flashcard) -> anyhow::Result<()> {
     })
 }
 
+pub(crate) fn remove_flashcard(index: usize) -> anyhow::Result<Vec<Flashcard>> {
+    let mut updated = Vec::new();
+    update_local_settings(|settings| {
+        if index < settings.flashcards.len() {
+            settings.flashcards.remove(index);
+            updated = settings.flashcards.clone();
+            true
+        } else {
+            updated = settings.flashcards.clone();
+            false
+        }
+    })?;
+    Ok(updated)
+}
+
 pub(crate) fn import_flashcards(cards: Vec<Flashcard>) -> anyhow::Result<(Vec<Flashcard>, usize)> {
     let mut result = (Vec::new(), 0);
     update_local_settings(|settings| {
